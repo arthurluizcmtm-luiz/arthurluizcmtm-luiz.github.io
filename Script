@@ -1,21 +1,22 @@
 --[[
-    GLUE SEA HUB v3
+    GLUE SEA HUB v3 — NO COOLDOWN + SILENT AIM + AUTO FRUTAS (Map.SpawnedFruits)
     LocalScript -> StarterPlayer > StarterPlayerScripts
 
-    NOVIDADES DA v3
-    1. Janela de MISSÕES separada (arrastável, com barra de progresso e lista de missões).
-    2. Noclip otimizado: lista de peças em cache, roda no Stepped e só escreve quando precisa.
-       Fica ativo com Auto Farm, viagem até o NPC ou missão automática ligada.
-    3. Auto Farm de TODOS os NPCs com o nome escolhido: sempre vai para o mais próximo vivo,
-       cicla sozinho e pula alvo que não morre em CONFIG.TARGET_TIMEOUT segundos.
-    4. Ao pegar a missão, lê o nome do alvo e começa o farm sozinho. O nome da missão
-       aceita variações (maiúsculas/minúsculas e sufixos como "Bandit [Lv.5]").
-    5. Botão "Fechar e limpar tudo" corrigido.
-    6. NOVO: card "Auto Upgrade de Status" na aba Stats (distribui os pontos sozinho).
+    Patches:
+      1) NO COOLDOWN: intervalos reduzidos
+      2) SILENT AIM: Networks.Send("AimUpdate", {P = posicaoNPC})
+      3) AUTO FRUTAS: workspace.Map.SpawnedFruits (apenas Tools)
+         - Scan automatico a cada 30s (configuravel)
+         - Escuta ChildAdded/ChildRemoved na pasta
+         - PRIORIDADE: pausa o farm -> coleta fruta -> retoma o farm
+      4) DEX reader
+      5) MISSAO AUTOMATICA MELHORADA: ao subir de nivel e liberar missao melhor,
+         teleporta ate o NPC (repete ate ficar nele), cancela a missao atual,
+         pega a do seu nivel e volta a farmar. Tudo automatico, sem confirmar.
 ]]
 
 --==================================================
--- SERVIÇOS
+-- SERVICOS
 --==================================================
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
@@ -27,12 +28,12 @@ local player = Players.LocalPlayer
 local backpack = player:WaitForChild("Backpack")
 
 --==================================================
--- CONFIGURAÇÕES
+-- CONFIGURACOES
 --==================================================
 local CONFIG = {
-	NPC_SCAN_INTERVAL = 2,
-	INVENTORY_SCAN_INTERVAL = 2,
-	LIVE_UPDATE_INTERVAL = 0.4,
+	NPC_SCAN_INTERVAL = 0.5,
+	INVENTORY_SCAN_INTERVAL = 0.5,
+	LIVE_UPDATE_INTERVAL = 0.2,
 
 	DEFAULT_HEIGHT = 12,
 	DEFAULT_RANGE = 12,
@@ -48,12 +49,12 @@ local CONFIG = {
 	QUEST_TRAVEL_FORCE = 50000,
 	QUEST_INTERACTION_DISTANCE = 8,
 	QUEST_DESCEND_DISTANCE = 25,
-	QUEST_REQUEST_TIMEOUT = 4,
+	QUEST_REQUEST_TIMEOUT = 0.5,
 
-	ATTACK_INTERVAL = 0.35,
+	ATTACK_INTERVAL = 0.1,
 
-	TARGET_TIMEOUT = 45, -- segundos no mesmo NPC antes de tentar outro
-	SKIP_DURATION = 10,  -- tempo que o NPC pulado fica de lado
+	TARGET_TIMEOUT = 15,
+	SKIP_DURATION = 0.5,
 }
 
 local THEME = {
@@ -78,8 +79,8 @@ local state = {
 	selectedNPC = nil,
 	selectedNPCName = nil,
 	selectedTool = nil,
-	selectedToolName = nil, -- guardado para recuperar a ferramenta depois de morrer
-	pendingTeleport = false, -- teleporta direto para o alvo ao voltar do respawn
+	selectedToolName = nil,
+	pendingTeleport = false,
 	targetSince = 0,
 	skipUntil = {},
 
@@ -101,17 +102,15 @@ local state = {
 
 	destroyed = false,
 
-	-- estatísticas da sessão
 	sessionStart = os.clock(),
 	farmSeconds = 0,
 	kills = 0,
 	questsCompleted = 0,
 	statBaseline = {},
 
-	-- missões
 	autoQuest = false,
 	questMenuData = nil,
-	questMenuCache = nil, -- último menu recebido (não é apagado, serve para exibir)
+	questMenuCache = nil,
 	activeQuest = nil,
 	questTargetName = nil,
 	expectedTarget = nil,
@@ -126,6 +125,30 @@ local state = {
 	questTravelAlign = nil,
 	questTravelAttachment = nil,
 	questInteractionBusy = false,
+
+	-- troca de missao ao subir de nivel
+	autoUpgradeQuest = true,
+	upgrading = false,
+
+	-- silent aim
+	silentAim = true,
+	silentAimRate = 30,
+	lastAimSent = 0,
+	lastAimPos = nil,
+	silentAimTarget = nil,
+	silentAimSends = 0,
+
+	-- auto frutas (workspace.Map.SpawnedFruits)
+	autoFruit = false,
+	fruitTeleportRange = 8,
+	fruitScanInterval = 30,
+	fruitList = {},
+	fruitCurrent = nil,
+	fruitCollected = 0,
+	fruitStatus = "Desativado",
+	fruitLastScan = 0,
+	fruitPausedFarm = false,
+	fruitWasFarming = false,
 }
 
 local connections = {}
@@ -134,12 +157,12 @@ local cleanup
 
 local followAttachment, targetAttachment, followAlign, followOrient, followCharacter, followNPC
 local hitboxOriginalSizes = {}
-local noclipParts = {} -- [part] = CanCollide original
+local noclipParts = {}
 local noclipActive = false
 local noclipRefreshTimer = 0
 
 --==================================================
--- UTILITÁRIOS
+-- UTILITARIOS
 --==================================================
 local function getRoot(model)
 	if not model or not model:IsA("Model") then return nil end
@@ -209,9 +232,7 @@ local function getPlayerRoot()
 end
 
 --==================================================
--- NOCLIP (OTIMIZADO)
--- Antes: GetDescendants() a cada frame. Agora: lista em cache, atualizada a cada 1 s,
--- e só escreve CanCollide quando ele realmente está ligado.
+-- NOCLIP
 --==================================================
 local function restoreNoclip()
 	for part, original in pairs(noclipParts) do
@@ -251,10 +272,9 @@ local function applyNoclip(dt)
 end
 
 local function needsNoclip()
-	return state.farm or state.questTraveling or state.autoQuest
+	return state.farm or state.questTraveling or state.autoQuest or state.autoFruit
 end
 
--- Stepped roda antes da física, que é o lugar certo para mexer em colisão
 table.insert(connections, RunService.Stepped:Connect(function(_, dt)
 	if state.destroyed then return end
 
@@ -334,15 +354,12 @@ rangePart.Size = Vector3.one * CONFIG.DEFAULT_RANGE * 2
 rangePart.Parent = workspace
 
 --==================================================
--- ACOMPANHAMENTO AÉREO
+-- ACOMPANHAMENTO AEREO
 --==================================================
--- CFrame com o rosto do personagem virado para o alvo. Com o alvo embaixo, o corpo
--- fica na horizontal, de bruços, olhando para o NPC.
 local function facingCFrame(from, to)
 	local direction = to - from
 	if direction.Magnitude < 0.1 then return CFrame.new(from) end
 
-	-- "cima" do corpo fixo na horizontal para o giro não ficar tremendo
 	local up = math.abs(direction.Unit:Dot(Vector3.zAxis)) > 0.99 and Vector3.xAxis or Vector3.zAxis
 	return CFrame.lookAt(from, to, up)
 end
@@ -397,7 +414,6 @@ local function startFollow(npcRoot)
 	followAlign.Responsiveness = CONFIG.FOLLOW_RESPONSIVENESS
 	followAlign.Parent = playerRoot
 
-	-- corpo na horizontal, rosto virado para o NPC
 	followOrient = Instance.new("AlignOrientation")
 	followOrient.Name = "GlueSeaFacing"
 	followOrient.Mode = Enum.OrientationAlignmentMode.OneAttachment
@@ -409,7 +425,6 @@ local function startFollow(npcRoot)
 	followOrient.CFrame = facingCFrame(playerRoot.Position, npcRoot.Position)
 	followOrient.Parent = playerRoot
 
-	-- sem isso o Humanoid endireita o personagem de volta
 	local character = player.Character
 	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
 	if humanoid then humanoid.PlatformStand = true end
@@ -420,15 +435,13 @@ local function startFollow(npcRoot)
 end
 
 --==================================================
--- TELEPORTE ESTÁVEL
--- Segura o personagem parado (ancorado) até o chão carregar, só solta quando ele está
--- firme no mapa e, se cair no vazio, teleporta de novo. Todos os teleportes usam isso.
+-- TELEPORTE ESTAVEL
 --==================================================
 state.keepOnMap = true
 state.teleporting = false
 state.guardUntil = 0
-state.stableSeconds = 1.5   -- tempo seguido no destino, sem ser puxado de volta, para considerar estável
-state.stableTolerance = 30  -- distância (studs) do destino a partir da qual conta como "voltou"
+state.stableSeconds = 0.5
+state.stableTolerance = 15
 
 local rayParams = RaycastParams.new()
 rayParams.FilterType = Enum.RaycastFilterType.Exclude
@@ -443,12 +456,6 @@ local function findGround(position)
 	return workspace:Raycast(position + Vector3.new(0, 5, 0), Vector3.new(0, -3000, 0), rayParams)
 end
 
--- destination: CFrame de destino
--- snapToGround: pousa no chão encontrado embaixo do destino (usado nos teleportes de ilha)
--- probe: posição onde procurar o chão (padrão: o próprio destino)
--- retarget: função opcional que devolve o destino atual (para alvos que se mexem)
--- Depois de soltar, teleporta DE NOVO sempre que o jogo te puxar de volta para longe do
--- destino, até ficar parado nele por state.stableSeconds seguidos.
 local function stableTeleport(destination, snapToGround, probe, retarget)
 	if state.teleporting or state.destroyed then return false end
 
@@ -467,7 +474,6 @@ local function stableTeleport(destination, snapToGround, probe, retarget)
 
 			pcall(function() player:RequestStreamAroundAsync(position, 4) end)
 
-			-- espera o chão carregar embaixo do destino (máx. 5 s)
 			local started = os.clock()
 			local ground = findGround(position)
 
@@ -477,7 +483,7 @@ local function stableTeleport(destination, snapToGround, probe, retarget)
 			end
 
 			local root = getPlayerRoot()
-			if root ~= playerRoot then return end -- morreu no meio do teleporte
+			if root ~= playerRoot then return end
 
 			local finalCFrame = destination
 			if snapToGround and ground then
@@ -488,7 +494,6 @@ local function stableTeleport(destination, snapToGround, probe, retarget)
 			root.AssemblyLinearVelocity = Vector3.zero
 			root.Anchored = false
 
-			-- ESTABILIZA: fica teleportando até parar de ser puxado de volta (máx. 20 s / 60 tentativas)
 			local attempts = 0
 			local loopStart = os.clock()
 			local stableSince = os.clock()
@@ -502,11 +507,12 @@ local function stableTeleport(destination, snapToGround, probe, retarget)
 				if not current then return end
 
 				local goal = (retarget and retarget()) or finalCFrame
+				if not goal then return end
+
 				local offset = (current.Position - goal.Position).Magnitude
 				local fell = current.Position.Y < goal.Position.Y - 60
 
 				if fell then
-					-- caiu no vazio: sobe de novo e segura um instante
 					attempts += 1
 					if attempts > 60 then return end
 
@@ -517,7 +523,6 @@ local function stableTeleport(destination, snapToGround, probe, retarget)
 					current.Anchored = false
 					stableSince = os.clock()
 				elseif offset > state.stableTolerance then
-					-- o jogo te puxou de volta para onde estava: teleporta de novo
 					attempts += 1
 					if attempts > 60 then return end
 
@@ -530,7 +535,6 @@ local function stableTeleport(destination, snapToGround, probe, retarget)
 			if ground then lastSafePosition = ground.Position + Vector3.new(0, 4, 0) end
 		end)
 
-		-- sempre solta o personagem, aconteça o que acontecer
 		local root = getPlayerRoot()
 		if root then root.Anchored = false end
 
@@ -544,10 +548,10 @@ local function stableTeleport(destination, snapToGround, probe, retarget)
 end
 
 --==================================================
--- SCANNER DE NPCs (POR EVENTOS)
+-- SCANNER DE NPCs
 --==================================================
-local npcModels = {} -- [model] = true
-local mobLastSeen = {} -- [nome em minúsculas] = última posição vista (vale para outras ilhas)
+local npcModels = {}
+local mobLastSeen = {}
 
 local function registerHumanoid(humanoid)
 	local model = humanoid.Parent
@@ -611,9 +615,8 @@ table.insert(connections, workspace.DescendantRemoving:Connect(function(descenda
 end))
 
 --==================================================
--- ALVOS: TODOS OS NPCs COM O NOME ESCOLHIDO
+-- ALVOS
 --==================================================
--- Seleção manual: nome exato. Missão: aceita variações do nome.
 local function getTargets()
 	local wanted = state.questTargetName or state.selectedNPCName
 	if not wanted then return {} end
@@ -692,7 +695,6 @@ local function getLastSeenPosition(wanted)
 	return nil
 end
 
--- sem nenhum alvo carregado por perto (ex.: você está em outra ilha): vai até onde ele foi visto
 local function huntMissingTargets()
 	local wanted = state.questTargetName or state.selectedNPCName
 	if not wanted or os.clock() - lastHunt < 6 then return end
@@ -736,16 +738,84 @@ local function stopFarm()
 end
 
 --==================================================
--- NETWORKS / MISSÕES
+-- NETWORKS
 --==================================================
 local Networks
 do
 	local ok, result = pcall(function()
 		return require(ReplicatedStorage:WaitForChild("Networks", 10))
 	end)
-	if ok then Networks = result else warn("Glue Sea: não foi possível carregar Networks.") end
+	if ok then Networks = result else warn("Glue Sea: nao foi possivel carregar Networks.") end
 end
 
+--==================================================
+-- SILENT AIM
+--==================================================
+local AIM_MIN_DELTA = 0.5
+
+local function sendSilentAim(position, force)
+	if not state.silentAim then return false end
+	if not Networks or typeof(position) ~= "Vector3" then return false end
+	if not (position.X == position.X and position.Y == position.Y and position.Z == position.Z) then
+		return false
+	end
+
+	local now = os.clock()
+
+	if not force then
+		if now - state.lastAimSent < 1 / state.silentAimRate then return false end
+		if state.lastAimPos and (position - state.lastAimPos).Magnitude < AIM_MIN_DELTA then
+			return false
+		end
+	end
+
+	state.lastAimSent = now
+	state.lastAimPos = position
+	state.silentAimSends += 1
+
+	local ok = pcall(function()
+		Networks.Send("AimUpdate", { P = position })
+	end)
+	return ok
+end
+
+local function getSilentAimTarget()
+	if state.questTargetName then
+		local missionTargets = getTargets()
+		if #missionTargets > 0 then
+			local playerRoot = getPlayerRoot()
+			local best, bestDist
+			for _, npc in ipairs(missionTargets) do
+				local root = getRoot(npc)
+				if root then
+					local d = playerRoot and (root.Position - playerRoot.Position).Magnitude or 0
+					if not best or d < bestDist then best, bestDist = npc, d end
+				end
+			end
+			if best then return best end
+		end
+	end
+
+	return state.selectedNPC
+end
+
+local function updateSilentAim()
+	if not state.silentAim then return end
+
+	local target = getSilentAimTarget()
+	state.silentAimTarget = target
+
+	local npcRoot = target and getRoot(target)
+	local npcHumanoid = target and target:FindFirstChildOfClass("Humanoid")
+
+	if npcRoot and npcHumanoid and npcHumanoid.Health > 0 then
+		sendSilentAim(npcRoot.Position + Vector3.new(0, 1.5, 0), false)
+	end
+end
+
+--==================================================
+-- MISSOES
+--==================================================
 local function getQuestTarget(data)
 	if typeof(data) ~= "table" then return nil end
 	if typeof(data.Target) == "string" and data.Target ~= "" then return data.Target end
@@ -770,7 +840,7 @@ local function chooseQuest(menuData)
 
 	local playerLevel = getPlayerLevel()
 	if not playerLevel then
-		state.questStatus = "Nível do jogador não identificado"
+		state.questStatus = "Nivel do jogador nao identificado"
 		return nil
 	end
 
@@ -791,11 +861,12 @@ local function chooseQuest(menuData)
 end
 
 local function sendQuestAccept(quest)
-	if not Networks or not quest or not state.questMenuData then return false end
+	if not Networks or not quest then return false end
 
-	local npcName = state.questMenuData.Npc
+	-- o menu pode ja ter fechado: usa o NPC guardado na propria missao escolhida
+	local npcName = quest.Npc or (state.questMenuData and state.questMenuData.Npc)
 	if not npcName then
-		state.questStatus = "NPC da missão não identificado"
+		state.questStatus = "NPC da missao nao identificado"
 		return false
 	end
 
@@ -810,6 +881,10 @@ local function sendQuestAccept(quest)
 	state.lastQuestRequestTime = os.clock()
 	state.expectedTarget = getQuestTarget(quest.Data)
 
+	-- guarda de onde veio a missao atual (usado para detectar missao melhor ao subir de nivel)
+	state.currentQuestNpcName = tostring(npcName)
+	state.currentQuestLevel = tonumber(quest.Data.Level) or 0
+
 	local ok, err = pcall(function()
 		Networks.Send("IslandQuestMenu", {
 			Action = "Accept",
@@ -820,12 +895,12 @@ local function sendQuestAccept(quest)
 
 	if not ok then
 		state.lastQuestRequest = nil
-		state.questStatus = "Erro ao solicitar missão"
-		warn("Glue Sea: erro ao aceitar missão:", err)
+		state.questStatus = "Erro ao solicitar missao"
+		warn("Glue Sea: erro ao aceitar missao:", err)
 		return false
 	end
 
-	state.questStatus = "Solicitando missão: " .. quest.Type
+	state.questStatus = "Solicitando missao: " .. quest.Type
 	return true
 end
 
@@ -837,10 +912,31 @@ local function cancelCurrentQuest()
 	end)
 
 	if ok then
-		state.questStatus = "Cancelando missão..."
+		state.questStatus = "Cancelando missao..."
 	else
-		state.questStatus = "Erro ao cancelar missão"
-		warn("Glue Sea: erro ao cancelar missão:", err)
+		state.questStatus = "Erro ao cancelar missao"
+		warn("Glue Sea: erro ao cancelar missao:", err)
+	end
+end
+
+-- declarada antes porque processQuestMenu precisa dela (definida mais abaixo)
+local beginAutomaticQuest
+
+-- termina a troca de missao (guarda o nivel para nao repetir a troca no mesmo nivel)
+local function finishUpgrade()
+	if state.upgrading then
+		state.upgrading = false
+		state.upgradeDoneLevel = getPlayerLevel()
+	end
+	state.questHoldUntil = 0
+end
+
+-- segura o jogador no NPC enquanto cancela/pega a missao (se o jogo puxar, teleporta de novo)
+local function holdAtNpc()
+	local root = getPlayerRoot()
+	if root then
+		state.questHoldPos = root.Position
+		state.questHoldUntil = os.clock() + 10
 	end
 end
 
@@ -853,34 +949,56 @@ local function processQuestMenu(data)
 
 	local chosen = chooseQuest(data)
 	if not chosen then
-		state.questStatus = "Nenhuma missão disponível para seu nível"
+		state.questStatus = "Nenhuma missao disponivel para seu nivel"
+
+		if state.upgrading then
+			finishUpgrade()
+			beginAutomaticQuest() -- volta a farmar a missao que ja estava ativa
+		end
 		return
 	end
 
+	chosen.Npc = data.Npc
 	local chosenTarget = getQuestTarget(chosen.Data)
 
 	if data.HasQuest then
 		local current = state.questTargetName
 
 		if current and current == chosenTarget then
-			state.questStatus = "Missão correta em andamento"
+			-- ja e a missao certa para o nivel
+			state.currentQuestNpcName = tostring(data.Npc)
+			state.currentQuestLevel = tonumber(chosen.Data.Level) or 0
+			state.questStatus = "Missao correta em andamento"
+
+			if state.upgrading then
+				finishUpgrade()
+				beginAutomaticQuest()
+			end
 			return
 		end
 
-		if state.activeQuest and current and current ~= chosenTarget then
-			state.pendingQuest = chosen
-			cancelCurrentQuest()
-		else
-			state.questStatus = "Já existe uma missão ativa"
-		end
+		-- missao errada (ou desconhecida): cancela e pega a do nivel, sem perguntar
+		state.pendingQuest = chosen
+		state.questStatus = "Cancelando missao antiga para pegar a do seu nivel..."
+		holdAtNpc()
+		cancelCurrentQuest()
+
+		-- se o servidor nao avisar o fim da missao, pega a nova mesmo assim
+		task.delay(2.5, function()
+			if state.destroyed or state.pendingQuest ~= chosen then return end
+
+			state.pendingQuest = nil
+			sendQuestAccept(chosen)
+		end)
 		return
 	end
 
+	holdAtNpc()
 	sendQuestAccept(chosen)
 end
 
 --==================================================
--- VIAGEM ATÉ O NPC DA MISSÃO
+-- VIAGEM ATE O NPC DA MISSAO
 --==================================================
 local function stopQuestTravel()
 	state.questTraveling = false
@@ -894,10 +1012,8 @@ local function stopQuestTravel()
 	state.questTravelRetries = 0
 end
 
--- Cache dos NPCs de missão de TODAS as ilhas. Mesmo que a ilha descarregue (streaming),
--- a posição fica guardada e dá para teleportar até lá e esperar o NPC carregar.
-local questNpcCache = {}   -- [nome] = { Name, Position, Required }
-local questNpcBlocked = {} -- [nome] = os.clock() até quando ignorar esse NPC
+local questNpcCache = {}
+local questNpcBlocked = {}
 
 local function getQuestNpcFolder()
 	local map = workspace:FindFirstChild("Map")
@@ -949,11 +1065,9 @@ local function findQuestNPC()
 		return { Model = model, Prompt = prompt, Required = best.Required, Name = best.Name }
 	end
 
-	-- NPC de outra ilha (ainda não carregada): vai até a posição guardada
 	return { Pending = true, Name = best.Name, Position = best.Position, Required = best.Required }
 end
 
--- teleporta o jogador para perto do ProximityPrompt, de frente para o NPC
 local function teleportNearQuestNPC(playerRoot, promptPart, npcRoot)
 	local npcPosition = npcRoot.Position
 	local anchor = promptPart.Position
@@ -964,7 +1078,6 @@ local function teleportNearQuestNPC(playerRoot, promptPart, npcRoot)
 end
 
 local function startQuestTravel(target)
-	-- NPC de outra ilha que ainda não carregou: teleporta para a posição guardada e espera
 	if target and target.Pending then
 		local playerRoot = getPlayerRoot()
 		if not playerRoot then return false end
@@ -995,7 +1108,7 @@ local function startQuestTravel(target)
 	state.questNPC = target.Model
 	state.questPrompt = target.Prompt
 	state.questTraveling = true
-	state.questStatus = "Teleportado para o NPC de missão: " .. target.Model.Name
+	state.questStatus = "Teleportado para o NPC de missao: " .. target.Model.Name
 
 	return true
 end
@@ -1018,7 +1131,7 @@ local function interactWithQuestPrompt()
 	if distance > maxDistance then return end
 
 	state.questInteractionBusy = true
-	state.questStatus = "Interagindo com NPC de missão..."
+	state.questStatus = "Interagindo com NPC de missao..."
 
 	task.spawn(function()
 		local ok, err = pcall(function()
@@ -1039,11 +1152,13 @@ local function interactWithQuestPrompt()
 	end)
 end
 
-local function beginAutomaticQuest()
+-- force = true: vai ate o NPC mesmo com missao ativa (usado na troca de missao)
+beginAutomaticQuest = function(force)
 	if not state.autoQuest then return end
+	force = force or state.upgrading
 
-	if state.activeQuest and state.questTargetName then
-		state.questStatus = "Missão ativa: " .. state.questTargetName
+	if not force and state.activeQuest and state.questTargetName then
+		state.questStatus = "Missao ativa: " .. state.questTargetName
 		state.selectedNPCName = state.questTargetName
 		startFarm()
 		return
@@ -1051,11 +1166,81 @@ local function beginAutomaticQuest()
 
 	local target = findQuestNPC()
 	if not target then
-		state.questStatus = "NPC de missão ou ProximityPrompt não encontrado"
+		state.questStatus = "NPC de missao ou ProximityPrompt nao encontrado"
 		return
 	end
 
 	startQuestTravel(target)
+end
+
+--==================================================
+-- TROCA DE MISSAO AO SUBIR DE NIVEL
+--==================================================
+-- Existe missao melhor liberada pelo nivel? (outro NPC, ou o mesmo NPC liberou Boss etc.)
+local function questUpgradeAvailable(level)
+	updateQuestNpcCache()
+
+	-- 1) um NPC de missao melhor foi liberado pelo nivel
+	local currentEntry = state.currentQuestNpcName and questNpcCache[state.currentQuestNpcName]
+	local currentRequired = (currentEntry and currentEntry.Required) or state.currentQuestLevel or 0
+	local now = os.clock()
+
+	for _, entry in pairs(questNpcCache) do
+		if entry.Name ~= state.currentQuestNpcName
+			and entry.Required <= level and entry.Required > currentRequired
+			and (questNpcBlocked[entry.Name] or 0) <= now then
+			return true
+		end
+	end
+
+	-- 2) o mesmo NPC liberou uma missao melhor (ex.: Boss)
+	local menu = state.questMenuCache
+	if typeof(menu) == "table" then
+		for _, questType in ipairs({ "Monster", "Boss" }) do
+			local quest = menu[questType]
+			local questLevel = typeof(quest) == "table" and tonumber(quest.Level) or nil
+
+			if questLevel and questLevel <= level and questLevel > (state.currentQuestLevel or 0)
+				and getQuestTarget(quest) ~= state.questTargetName then
+				return true
+			end
+		end
+	end
+
+	return false
+end
+
+local function startQuestUpgrade()
+	if state.upgrading or not state.autoQuest then return end
+
+	state.upgrading = true
+	state.upgradeStartedAt = os.clock()
+	state.questMenuData = nil
+	state.pendingQuest = nil
+	state.questStatus = "Novo nivel! Indo ao NPC para trocar de missao..."
+
+	stopFarm() -- o farm volta sozinho quando a nova missao comecar
+	stopQuestTravel()
+	beginAutomaticQuest(true)
+end
+
+local function checkQuestUpgrade()
+	if not state.autoQuest or not state.autoUpgradeQuest then return end
+	if state.upgrading or not state.activeQuest then return end
+	if state.pendingQuest or state.questInteractionBusy then return end
+
+	local level = getPlayerLevel()
+	if not level then return end
+
+	-- ja tentou neste nivel: so tenta de novo no proximo (ou 60s depois se falhou)
+	if state.upgradeDoneLevel == level then return end
+	if state.upgradeTriedLevel == level and os.clock() - (state.upgradeTriedAt or 0) < 60 then return end
+
+	if questUpgradeAvailable(level) then
+		state.upgradeTriedLevel = level
+		state.upgradeTriedAt = os.clock()
+		startQuestUpgrade()
+	end
 end
 
 local function connectQuestNetworks()
@@ -1083,27 +1268,32 @@ local function connectQuestNetworks()
 
 			if data.Action == "Start" or data.Action == "Update" then
 				state.activeQuest = data
-				-- lê o nome do alvo; se o pacote não trouxer, usa o da missão que foi aceita
 				state.questTargetName = getQuestTarget(data) or state.expectedTarget
+
+				-- a nova missao comecou: termina a troca e solta o jogador
+				if state.upgrading and not state.pendingQuest
+					and (data.Action == "Start"
+						or (state.expectedTarget and getQuestTarget(data) == state.expectedTarget)) then
+					finishUpgrade()
+				end
 
 				if state.questTargetName then
 					state.questStatus = "Em andamento: " .. state.questTargetName
 
-					if state.autoQuest then
+					if state.autoQuest and not state.upgrading then
 						stopQuestTravel()
 						state.selectedNPCName = state.questTargetName
 
 						task.defer(function()
 							if state.destroyed or not state.autoQuest then return end
 							scanNPCs()
-							-- só reinicia o farm se ele ainda não estiver rodando nesse alvo
 							if not state.farm then startFarm() else selectNextTarget() end
 						end)
 					end
 				end
 
 			elseif data.Action == "Complete" then
-				state.questStatus = "Missão concluída!"
+				state.questStatus = "Missao concluida!"
 				state.questsCompleted += 1
 				state.activeQuest = data
 
@@ -1112,7 +1302,7 @@ local function connectQuestNetworks()
 				state.questTargetName = nil
 				state.expectedTarget = nil
 				state.lastQuestRequest = nil
-				state.questStatus = "Missão encerrada"
+				state.questStatus = "Missao encerrada"
 				stopFarm()
 
 				if state.pendingQuest then
@@ -1143,9 +1333,8 @@ end
 connectQuestNetworks()
 
 --==================================================
--- INVENTÁRIO
+-- INVENTARIO
 --==================================================
--- o Roblox cria uma Backpack NOVA a cada respawn: sempre pega a atual
 local function refreshBackpack()
 	local current = player:FindFirstChildOfClass("Backpack")
 	if current then backpack = current end
@@ -1180,7 +1369,6 @@ local function scanInventory()
 		changed = true
 	end
 
-	-- depois de morrer a ferramenta é recriada: reencontra pelo nome salvo
 	if not state.selectedTool and state.selectedToolName then
 		for _, tool in ipairs(found) do
 			if tool.Name == state.selectedToolName then
@@ -1222,10 +1410,21 @@ local function activateSelectedTool()
 	pcall(function() tool:Activate() end)
 end
 
+local function activateWithAim()
+	local target = getSilentAimTarget()
+	local npcRoot = target and getRoot(target)
+	local npcHumanoid = target and target:FindFirstChildOfClass("Humanoid")
+
+	if npcRoot and npcHumanoid and npcHumanoid.Health > 0 then
+		sendSilentAim(npcRoot.Position + Vector3.new(0, 1.5, 0), true)
+	end
+
+	activateSelectedTool()
+end
+
 --==================================================
 -- BIBLIOTECA DE INTERFACE
 --==================================================
--- ESTATÍSTICAS
 local function formatTime(seconds)
 	seconds = math.floor(seconds)
 	return string.format("%02d:%02d:%02d", seconds // 3600, (seconds % 3600) // 60, seconds % 60)
@@ -1243,7 +1442,6 @@ local function formatNumber(value)
 	return tostring(math.floor(value * 100) / 100)
 end
 
--- lê leaderstats, pastas comuns de dados e atributos do jogador
 local function readGameStats()
 	local entries, seen = {}, {}
 
@@ -1257,7 +1455,6 @@ local function readGameStats()
 		end
 	end
 
-	-- varre tudo que está dentro do jogador (menos GUI e mochila)
 	local skip = { PlayerGui = true, Backpack = true, PlayerScripts = true, StarterGear = true }
 
 	for _, child in ipairs(player:GetChildren()) do
@@ -1380,7 +1577,6 @@ local function topButton(parent, text, offset, color)
 	return btn
 end
 
--- cria uma janela completa (barra, fechar, minimizar, arrastar)
 local function makeWindow(titleText, width, height, position)
 	local frame = new("Frame", {
 		Size = UDim2.fromOffset(width, height),
@@ -1453,7 +1649,6 @@ local function newPage(holder)
 	return page
 end
 
--- componentes
 local function card(page, titleText)
 	local frame = new("Frame", {
 		Size = UDim2.new(1, 0, 0, 0),
@@ -1497,7 +1692,6 @@ local function label(parent, text, subtle)
 	}, parent)
 end
 
--- funções chamadas a cada LIVE_UPDATE_INTERVAL para manter a interface atualizada
 local liveFns = {}
 
 local function bindLabel(parent, getText, subtle)
@@ -1576,7 +1770,6 @@ local function toggle(parent, text, initial, callback)
 		callback(value)
 	end)
 
-	-- setter que só atualiza o visual (usado pelo código, não dispara o callback)
 	return function(newValue)
 		if newValue ~= value then
 			value = newValue
@@ -1643,7 +1836,6 @@ local function searchBox(parent, placeholder, initial, callback)
 	return box
 end
 
--- lista com scroll: clear() + addItem() refazem só os itens
 local function listBox(parent, height)
 	local frame = new("ScrollingFrame", {
 		Size = UDim2.new(1, 0, 0, height),
@@ -1707,10 +1899,10 @@ local function listBox(parent, height)
 end
 
 --==================================================
--- JANELA PRINCIPAL (HUB)
+-- JANELA PRINCIPAL
 --==================================================
 local hub = makeWindow(
-	"GLUE SEA  <font color=\"#8b5cf6\">HUB</font>  <font size=\"11\" color=\"#9690b6\">v3</font>",
+	"GLUE SEA  <font color=\"#8b5cf6\">HUB</font>  <font size=\"11\" color=\"#9690b6\">v3 NO CD + AIM + FRUTAS</font>",
 	720, 480, UDim2.new(0.5, -440, 0.5, -240)
 )
 
@@ -1786,16 +1978,19 @@ end
 
 local homePage = addTab("Home", "🏠")
 local farmPage = addTab("Auto Farm", "⚔")
+local aimPage = addTab("Silent Aim", "🎯")
+local fruitPage = addTab("Frutas", "🍎")
 local statsPage = addTab("Stats", "📊")
 local scannerPage = addTab("Scanner", "📡")
 local islandPage = addTab("Ilhas", "🏝")
+local dexPage = addTab("Dex", "📖")
 local configPage = addTab("Config", "⚙")
 
 --==================================================
--- JANELA DE MISSÕES
+-- JANELA DE MISSOES
 --==================================================
 local questWindow = makeWindow(
-	"<font color=\"#8b5cf6\">MISSÕES</font>",
+	"<font color=\"#8b5cf6\">MISSOES</font>",
 	400, 480, UDim2.new(0.5, 290, 0.5, -240)
 )
 
@@ -1811,42 +2006,62 @@ local questHolder = new("Frame", {
 local questPage = newPage(questHolder)
 
 do
-	local control = card(questPage, "Missão automática")
+	local control = card(questPage, "Missao automatica")
 
-	bindLabel(control, function() return "Nível do jogador: " .. tostring(getPlayerLevel() or "não identificado") end)
+	bindLabel(control, function() return "Nivel do jogador: " .. tostring(getPlayerLevel() or "nao identificado") end)
 	bindLabel(control, function() return "Status: " .. state.questStatus end)
 
-	ui.setQuestToggle = toggle(control, "Ativar missão automática (+ noclip)", false, function(value)
+	ui.setQuestToggle = toggle(control, "Ativar missao automatica (+ noclip + aim)", false, function(value)
 		state.autoQuest = value
 
 		if value then
-			state.questStatus = "Iniciando busca de missão..."
+			state.questStatus = "Iniciando busca de missao..."
 			state.questMenuData = nil
 			beginAutomaticQuest()
 		else
 			state.pendingQuest = nil
+			state.upgrading = false
+			state.questHoldUntil = 0
 			stopQuestTravel()
 			stopFarm()
 			state.questStatus = "Desativado"
 		end
 	end)
 
-	button(control, "Procurar NPC de missão novamente", function()
+	button(control, "Procurar NPC de missao novamente", function()
 		if state.autoQuest then
 			state.questMenuData = nil
 			beginAutomaticQuest()
 		end
 	end)
 
-	button(control, "Cancelar missão atual", cancelCurrentQuest, true)
+	button(control, "Cancelar missao atual", cancelCurrentQuest, true)
 
-	-- missão atual
-	local current = card(questPage, "Missão atual")
+	toggle(control, "Trocar de missao ao subir de nivel", state.autoUpgradeQuest, function(value)
+		state.autoUpgradeQuest = value
+	end)
+
+	button(control, "Trocar para a missao do meu nivel agora", function()
+		if not state.autoQuest then
+			state.questStatus = "Ative a missao automatica primeiro"
+			return
+		end
+
+		state.upgradeDoneLevel = nil
+		state.upgradeTriedLevel = nil
+		startQuestUpgrade()
+	end)
+
+	bindLabel(control, function()
+		return "Troca de missao: " .. (state.upgrading and "EM ANDAMENTO" or "aguardando novo nivel")
+	end, true)
+
+	local current = card(questPage, "Missao atual")
 
 	bindLabel(current, function()
 		local q = state.activeQuest
-		if not q then return "Nenhuma missão ativa." end
-		return tostring(q.Title or "Missão")
+		if not q then return "Nenhuma missao ativa." end
+		return tostring(q.Title or "Missao")
 			.. "\nAlvo: " .. tostring(q.Target or state.questTargetName or "—")
 			.. "\nEXP: " .. tostring(q.Exp or "?") .. "   Cash: " .. tostring(q.Cash or "?")
 	end)
@@ -1884,96 +2099,45 @@ do
 		tween(barFill, { Size = UDim2.fromScale(ratio, 1) }, 0.25)
 	end)
 
-	-- farm da missão
-	local farmInfo = card(questPage, "Farm da missão")
+	local farmInfo = card(questPage, "Farm da missao")
 
 	bindLabel(farmInfo, function() return "Alvo: " .. tostring(state.questTargetName or "nenhum") end)
 	bindLabel(farmInfo, function()
 		return "NPCs vivos com esse nome: " .. #getTargets()
 	end)
 	bindLabel(farmInfo, function()
-		return "Atacando agora: " .. tostring(state.selectedNPC and state.selectedNPC.Name or "ninguém")
+		return "Atacando agora: " .. tostring(state.selectedNPC and state.selectedNPC.Name or "ninguem")
 	end, true)
 	bindLabel(farmInfo, function()
-		local npc = state.questNPC
-		return "NPC de missão: " .. tostring(npc and npc.Name or "nenhum")
+		return "Silent aim: " .. (state.silentAim and "ATIVO" or "desativado")
+			.. "   |   Alvo: " .. tostring(state.silentAimTarget and state.silentAimTarget.Name or "nenhum")
 	end, true)
-
-	-- missões do servidor
-	local received = card(questPage, "Missões disponíveis")
-	local missionList
-
-	function ui.refreshMissionList()
-		if not missionList then return end
-		missionList.clear()
-
-		local data = state.questMenuCache
-		local query = state.missionSearch:lower()
-		local visible = 0
-
-		if typeof(data) == "table" then
-			for _, questType in ipairs({ "Monster", "Boss" }) do
-				local quest = data[questType]
-
-				if typeof(quest) == "table" then
-					local searchText = table.concat({
-						tostring(quest.Title or ""), tostring(quest.Target or ""), questType,
-						tostring(quest.Level or ""), tostring(quest.Exp or ""), tostring(quest.Cash or ""),
-					}, " "):lower()
-
-					if query == "" or string.find(searchText, query, 1, true) then
-						visible += 1
-
-						local isCurrent = state.questTargetName ~= nil
-							and state.questTargetName == quest.Target
-
-						missionList.addItem(
-							questType .. "  |  Nível " .. tostring(quest.Level or "?")
-								.. (quest.Locked == true and "  🔒" or "")
-								.. "\nAlvo: " .. tostring(quest.Target or "?")
-								.. "  |  EXP " .. tostring(quest.Exp or "?")
-								.. "  |  Cash " .. tostring(quest.Cash or "?"),
-							isCurrent, nil, 44
-						)
-					end
-				end
-			end
-		end
-
-		if visible == 0 then
-			missionList.addText(data and "Nenhuma missão corresponde à pesquisa."
-				or "Ative a missão automática e aguarde o menu do NPC para as missões aparecerem aqui.")
-		end
-	end
-
-	searchBox(received, "Pesquisar missão, alvo, tipo ou nível...", state.missionSearch, function(value)
-		state.missionSearch = value
-		ui.refreshMissionList()
-	end)
-
-	missionList = listBox(received, 150)
-	ui.refreshMissionList()
 end
 
 --==================================================
--- PÁGINAS DO HUB
---==================================================
 -- HOME
+--==================================================
 do
 	local status = card(homePage, "Painel")
 	bindLabel(status, function() return "Auto Farm: " .. (state.farm and "ATIVO" or "desativado") end)
 	bindLabel(status, function() return "Noclip: " .. (noclipActive and "ATIVO" or "desativado") end)
-	bindLabel(status, function() return "Missão automática: " .. (state.autoQuest and "ativada" or "desativada") end)
-	bindLabel(status, function() return "Status da missão: " .. state.questStatus end)
+	bindLabel(status, function() return "Missao automatica: " .. (state.autoQuest and "ativada" or "desativada") end)
+	bindLabel(status, function() return "Silent Aim: " .. (state.silentAim and "ATIVO" or "desativado") end)
+	bindLabel(status, function() return "Auto Frutas: " .. (state.autoFruit and "ATIVO" or "desativado") end)
+	bindLabel(status, function() return "Status da missao: " .. state.questStatus end)
 
-	local info = card(homePage, "Informações")
-	bindLabel(info, function() return "Nível do jogador: " .. tostring(getPlayerLevel() or "não identificado") end)
+	local info = card(homePage, "Informacoes")
+	bindLabel(info, function() return "Nivel do jogador: " .. tostring(getPlayerLevel() or "nao identificado") end)
 	bindLabel(info, function() return "Tipos de NPC: " .. #state.npcGroups .. "   |   NPCs: " .. #state.npcs end)
 	bindLabel(info, function() return "Alvo (nome): " .. tostring(state.questTargetName or state.selectedNPCName or "nenhum") end)
-	bindLabel(info, function() return "Atacando: " .. tostring(state.selectedNPC and state.selectedNPC.Name or "ninguém") end)
-	bindLabel(info, function() return "Equipamento: " .. (state.selectedTool and state.selectedTool.Name or "nenhum") end)
+	bindLabel(info, function() return "Atacando: " .. tostring(state.selectedNPC and state.selectedNPC.Name or "ninguem") end)
+	bindLabel(info, function()
+		local folder = workspace:FindFirstChild("Map") and workspace.Map:FindFirstChild("SpawnedFruits")
+		return "Frutas (Tools) em Map.SpawnedFruits: " .. (folder and #folder:GetChildren() or 0)
+			.. "   |   Coletadas: " .. state.fruitCollected
+	end)
 
-	button(info, "Mostrar / ocultar janela de missões", function()
+	button(info, "Mostrar / ocultar janela de missoes", function()
 		questWindow.frame.Visible = not questWindow.frame.Visible
 	end)
 
@@ -1983,10 +2147,56 @@ do
 	end)
 end
 
--- AUTO FARM
+--==================================================
+-- SILENT AIM
+--==================================================
 do
-	local targets = card(farmPage, "Seleção de NPC")
-	label(targets, "O farm ataca TODOS os NPCs com o nome escolhido, sempre o mais próximo.", true)
+	local aimCard = card(aimPage, "Silent Aim (via AimUpdate)")
+	label(aimCard, "Usa o remote AimUpdate do proprio jogo para mirar no NPC da missao/farm. O servidor confia no P enviado pelo cliente.", true)
+
+	ui.setAimToggle = toggle(aimCard, "Ativar silent aim", state.silentAim, function(value)
+		state.silentAim = value
+		if not value then state.silentAimTarget = nil end
+	end)
+
+	bindLabel(aimCard, function()
+		return "Alvo atual: " .. tostring(state.silentAimTarget and state.silentAimTarget.Name or "nenhum")
+	end)
+	bindLabel(aimCard, function()
+		return "Envios na sessao: " .. formatNumber(state.silentAimSends)
+	end, true)
+	bindLabel(aimCard, function()
+		return "Taxa: " .. state.silentAimRate .. "/s   |   Distancia minima: " .. AIM_MIN_DELTA
+	end, true)
+
+	field(aimCard, "Taxa de envio (por segundo)", state.silentAimRate, function(text, box)
+		local number = tonumber(text)
+		if number then state.silentAimRate = math.clamp(math.floor(number), 1, 120) end
+		box.Text = tostring(state.silentAimRate)
+	end)
+
+	button(aimCard, "Forcar envio agora", function()
+		local target = getSilentAimTarget()
+		local npcRoot = target and getRoot(target)
+		if npcRoot then
+			sendSilentAim(npcRoot.Position + Vector3.new(0, 1.5, 0), true)
+		end
+	end)
+
+	button(aimCard, "Zerar contador", function()
+		state.silentAimSends = 0
+	end)
+
+	local info = card(aimPage, "Como funciona")
+	label(info, "1. Envia AimUpdate a cada frame.\n2. Antes de cada Activate() forca um envio extra.\n3. O servidor usa o P recebido para calcular o hit.\n4. Prioriza o NPC da missao; senao, o alvo do farm.", true)
+end
+
+--==================================================
+-- AUTO FARM
+--==================================================
+do
+	local targets = card(farmPage, "Selecao de NPC")
+	label(targets, "O farm ataca TODOS os NPCs com o nome escolhido, sempre o mais proximo. Silent aim mira no NPC da missao automaticamente.", true)
 
 	local npcList
 	function ui.refreshNPCList()
@@ -2023,7 +2233,7 @@ do
 	npcList = listBox(targets, 150)
 	ui.refreshNPCList()
 
-	button(targets, "Limpar seleção", function()
+	button(targets, "Limpar selecao", function()
 		stopFarm()
 		state.selectedNPCName = nil
 		updateDebugHitbox()
@@ -2034,12 +2244,12 @@ do
 	bindLabel(targets, function()
 		local npc = state.selectedNPC
 		return "Alvo atual: " .. tostring(npc and npc.Name or "nenhum")
-			.. "  |  Nível: " .. tostring(getLevel(npc) or "?")
+			.. "  |  Nivel: " .. tostring(getLevel(npc) or "?")
 			.. "  |  Vivos: " .. #getTargets()
 	end, true)
 
 	local control = card(farmPage, "Controle")
-	ui.setFarmToggle = toggle(control, "Auto Farm", false, function(value)
+	ui.setFarmToggle = toggle(control, "Auto Farm (+ silent aim)", false, function(value)
 		if value then startFarm() else stopFarm() end
 	end)
 
@@ -2052,7 +2262,7 @@ do
 		box.Text = tostring(state.height)
 	end)
 
-	field(control, "Raio da visualização", state.range, function(text, box)
+	field(control, "Raio da visualizacao", state.range, function(text, box)
 		local number = tonumber(text)
 		if number then state.range = math.clamp(number, 2, CONFIG.MAX_RANGE) end
 		box.Text = tostring(state.range)
@@ -2060,8 +2270,7 @@ do
 
 	toggle(control, "Mostrar alcance", state.showRange, function(value) state.showRange = value end)
 
-	-- equipamento
-	local gear = card(farmPage, "Equipamento automático")
+	local gear = card(farmPage, "Equipamento automatico")
 	local toolList
 
 	function ui.refreshToolList()
@@ -2090,11 +2299,10 @@ do
 	end)
 	bindLabel(gear, function() return "Selecionado: " .. (state.selectedTool and state.selectedTool.Name or "nenhum") end, true)
 
-	-- hitbox
 	local hitbox = card(farmPage, "Hitbox")
-	label(hitbox, "A expansão vale só no cliente e é aplicada a cada novo alvo.", true)
+	label(hitbox, "A expansao vale so no cliente e e aplicada a cada novo alvo.", true)
 
-	field(hitbox, "Expansão por eixo", state.hitboxExpansion, function(text, box)
+	field(hitbox, "Expansao por eixo", state.hitboxExpansion, function(text, box)
 		local number = tonumber(text)
 		if number then
 			state.hitboxExpansion = math.clamp(number, 0, 30)
@@ -2102,7 +2310,7 @@ do
 			if state.selectedNPC then
 				if state.hitboxExpansion > 0 then
 					if not expandHitbox(state.selectedNPC, state.hitboxExpansion) then
-						warn("Glue Sea: peça de hitbox não encontrada no NPC.")
+						warn("Glue Sea: peca de hitbox nao encontrada no NPC.")
 					end
 				else
 					restoreHitbox(state.selectedNPC)
@@ -2119,7 +2327,6 @@ do
 		updateDebugHitbox()
 	end)
 
-	-- visualizador
 	local viewer = card(farmPage, "Visualizador de hitbox")
 	toggle(viewer, "Mostrar caixa", state.debugEnabled, function(value)
 		state.debugEnabled = value
@@ -2149,17 +2356,13 @@ do
 		updateDebugHitbox()
 	end)
 
-	--==================================================
-	-- AUTO SKILL
-	-- Aperta as teclas das skills em sequência enquanto o farm ataca um alvo.
-	--==================================================
 	local autoSkill = {
 		enabled = false,
 		onlyWithTarget = true,
 		keysText = "Z,X,C,V",
 		keys = {},
-		interval = 1.2, -- segundos entre uma skill e a próxima
-		hold = 0.1,     -- tempo com a tecla pressionada
+		interval = 0.1,
+		hold = 0.03,
 		index = 0,
 		status = "Desativado",
 	}
@@ -2188,6 +2391,12 @@ do
 	local function pressKey(keyCode)
 		if not virtualInput then return false end
 
+		local target = getSilentAimTarget()
+		local npcRoot = target and getRoot(target)
+		if npcRoot then
+			sendSilentAim(npcRoot.Position + Vector3.new(0, 1.5, 0), true)
+		end
+
 		local ok = pcall(function()
 			virtualInput:SendKeyEvent(true, keyCode, false, game)
 		end)
@@ -2212,7 +2421,7 @@ do
 					if pressKey(keyCode) then
 						autoSkill.status = "Usou a skill: " .. keyCode.Name
 					else
-						autoSkill.status = "Não consegui apertar a tecla (VirtualInputManager bloqueado)"
+						autoSkill.status = "Nao consegui apertar a tecla (VirtualInputManager bloqueado)"
 					end
 				elseif not ready then
 					autoSkill.status = "Aguardando alvo..."
@@ -2222,7 +2431,7 @@ do
 	end)
 
 	local skill = card(farmPage, "Auto Skill")
-	label(skill, "Aperta as teclas das skills em sequência enquanto o farm ataca um alvo. Separe as teclas por vírgula (ex: Z,X,C,V ou 1,2,3).", true)
+	label(skill, "Aperta as teclas das skills em sequencia. Forca o AimUpdate antes de cada skill.", true)
 
 	toggle(skill, "Ativar auto skill", false, function(value)
 		autoSkill.enabled = value
@@ -2230,7 +2439,7 @@ do
 		autoSkill.status = value and "Ativado" or "Desativado"
 	end)
 
-	toggle(skill, "Só com farm ativo e alvo vivo", autoSkill.onlyWithTarget, function(value)
+	toggle(skill, "So com farm ativo e alvo vivo", autoSkill.onlyWithTarget, function(value)
 		autoSkill.onlyWithTarget = value
 	end)
 
@@ -2247,13 +2456,13 @@ do
 
 	field(skill, "Intervalo entre skills (s)", autoSkill.interval, function(text, box)
 		local number = tonumber(text)
-		if number then autoSkill.interval = math.clamp(number, 0.1, 30) end
+		if number then autoSkill.interval = math.clamp(number, 0.05, 30) end
 		box.Text = tostring(autoSkill.interval)
 	end)
 
 	field(skill, "Tempo segurando a tecla (s)", autoSkill.hold, function(text, box)
 		local number = tonumber(text)
-		if number then autoSkill.hold = math.clamp(number, 0.02, 3) end
+		if number then autoSkill.hold = math.clamp(number, 0.03, 3) end
 		box.Text = tostring(autoSkill.hold)
 	end)
 
@@ -2265,29 +2474,376 @@ do
 	bindLabel(skill, function() return "Status: " .. autoSkill.status end, true)
 end
 
--- STATS
+--==================================================
+-- AUTO FRUTAS (workspace.Map.SpawnedFruits — prioridade sobre o farm)
+--==================================================
 do
-	local session = card(statsPage, "Sessão")
+	local SPAWN_PATH = { "Map", "SpawnedFruits" }
+	local fruitFolderConnections = {}
+	local lastAutoScan = 0
 
-	bindLabel(session, function() return "Tempo de sessão: " .. formatTime(os.clock() - state.sessionStart) end)
+	local function getSpawnFolder()
+		local current = workspace
+		for _, name in ipairs(SPAWN_PATH) do
+			if not current then return nil end
+			current = current:FindFirstChild(name)
+		end
+		return current
+	end
+
+	local function isFruitTool(inst)
+		if not inst or not inst.Parent then return false end
+		if not inst:IsA("Tool") then return false end
+		local folder = getSpawnFolder()
+		return folder ~= nil and inst.Parent == folder
+	end
+
+	local function getToolPosition(tool)
+		if not tool or not tool:IsA("Tool") then return nil end
+		local handle = tool:FindFirstChild("Handle")
+		if handle and handle:IsA("BasePart") then return handle.Position end
+		local part = tool:FindFirstChildWhichIsA("BasePart", true)
+		if part then return part.Position end
+		local ok, pivot = pcall(function() return tool:GetPivot() end)
+		if ok then return pivot.Position end
+		return nil
+	end
+
+	local function pauseFarmForFruit()
+		if not state.farm then return false end
+
+		state.fruitWasFarming = true
+		state.fruitPausedFarm = true
+
+		state.farm = false
+		state.selectedNPC = nil
+		stopFollow()
+		restoreAllHitboxes()
+		updateDebugHitbox()
+		if ui.setFarmToggle then ui.setFarmToggle(false) end
+
+		return true
+	end
+
+	local function resumeFarmAfterFruit()
+		if not state.fruitPausedFarm then return false end
+
+		state.fruitPausedFarm = false
+
+		if state.questTargetName or state.selectedNPCName then
+			startFarm()
+		end
+
+		return true
+	end
+
+	local function scanFruits()
+		local folder = getSpawnFolder()
+		local found = {}
+
+		if folder then
+			for _, child in ipairs(folder:GetChildren()) do
+				if isFruitTool(child) then
+					local pos = getToolPosition(child)
+					if pos then
+						table.insert(found, { instance = child, position = pos, kind = "Tool" })
+					end
+				end
+			end
+		end
+
+		local playerRoot = getPlayerRoot()
+		if playerRoot then
+			table.sort(found, function(a, b)
+				return (a.position - playerRoot.Position).Magnitude
+					< (b.position - playerRoot.Position).Magnitude
+			end)
+		end
+
+		state.fruitList = found
+		state.fruitLastScan = os.clock()
+		return found
+	end
+
+	local function collectFruit(tool)
+		if not isFruitTool(tool) then return false end
+
+		local prompt = tool:FindFirstChildWhichIsA("ProximityPrompt", true)
+		if prompt and prompt.Enabled then
+			pcall(function()
+				prompt:InputHoldBegin()
+				task.wait(math.max(prompt.HoldDuration, 0.1))
+				prompt:InputHoldEnd()
+			end)
+			return true
+		end
+
+		local click = tool:FindFirstChildWhichIsA("ClickDetector", true)
+		if click then
+			pcall(function() click:MouseClick(player) end)
+			return true
+		end
+
+		local character = player.Character
+		if character then
+			pcall(function() tool.Parent = backpack end)
+			return true
+		end
+
+		return false
+	end
+
+	local function teleportToTool(tool)
+		local pos = getToolPosition(tool)
+		if not pos then return false end
+		local target = pos + Vector3.new(0, 3, 0)
+		stableTeleport(CFrame.new(target), false, pos)
+		return true
+	end
+
+	local function watchFruitFolder()
+		for _, connection in ipairs(fruitFolderConnections) do
+			pcall(function() connection:Disconnect() end)
+		end
+		table.clear(fruitFolderConnections)
+
+		local folder = getSpawnFolder()
+		if not folder then return end
+
+		table.insert(fruitFolderConnections, folder.ChildAdded:Connect(function(child)
+			if isFruitTool(child) and state.autoFruit then
+				local pos = getToolPosition(child)
+				if pos then
+					table.insert(state.fruitList, { instance = child, position = pos, kind = "Tool" })
+					pauseFarmForFruit()
+				end
+			end
+		end))
+
+		table.insert(fruitFolderConnections, folder.ChildRemoved:Connect(function(child)
+			for i, fruit in ipairs(state.fruitList) do
+				if fruit.instance == child then
+					table.remove(state.fruitList, i)
+					break
+				end
+			end
+		end))
+	end
+
+	local watchedFolder = getSpawnFolder()
+	watchFruitFolder()
+
+	task.spawn(function()
+		while not state.destroyed do
+			local folder = getSpawnFolder()
+			if folder ~= watchedFolder or not watchedFolder then
+				watchedFolder = folder
+				watchFruitFolder()
+			end
+
+			if state.autoFruit then
+				if os.clock() - lastAutoScan >= state.fruitScanInterval then
+					lastAutoScan = os.clock()
+					scanFruits()
+				end
+
+				local valid = {}
+				for _, fruit in ipairs(state.fruitList) do
+					if isFruitTool(fruit.instance) then
+						table.insert(valid, fruit)
+					end
+				end
+				state.fruitList = valid
+
+				if #valid > 0 then
+					pauseFarmForFruit()
+
+					local playerRoot = getPlayerRoot()
+					local best, bestDist
+					if playerRoot then
+						for _, fruit in ipairs(valid) do
+							local d = (fruit.position - playerRoot.Position).Magnitude
+							if not best or d < bestDist then
+								best, bestDist = fruit, d
+							end
+						end
+					else
+						best = valid[1]
+					end
+
+					if best then
+						state.fruitCurrent = best
+						state.fruitStatus = "PRIORIDADE: coletando " .. best.instance.Name
+							.. " (" .. #valid .. " restantes)"
+
+						local root = getPlayerRoot()
+						local dist = root and (best.position - root.Position).Magnitude or math.huge
+
+						if dist > state.fruitTeleportRange then
+							teleportToTool(best.instance)
+							task.wait(0.4)
+						end
+
+						if not collectFruit(best.instance) then
+							state.fruitStatus = "Nao consegui coletar " .. best.instance.Name
+						else
+							state.fruitCollected += 1
+						end
+
+						task.wait(0.3)
+					end
+				else
+					state.fruitStatus = "Nenhuma fruta em Map.SpawnedFruits"
+					state.fruitCurrent = nil
+					resumeFarmAfterFruit()
+				end
+			end
+			task.wait(0.4)
+		end
+	end)
+
+	local fruitCard = card(fruitPage, "Auto Coletar Frutas (Map.SpawnedFruits)")
+	label(fruitCard, "Observa workspace.Map.SpawnedFruits. Frutas sao Tools. Ao aparecer fruta, o farm e PAUSADO, a fruta e coletada e o farm RETOMA. Scan automatico a cada 30s (configuravel).", true)
+
+	ui.setFruitToggle = toggle(fruitCard, "Ativar auto coletar frutas (prioridade)", false, function(value)
+		state.autoFruit = value
+		if value then
+			state.fruitStatus = "Ativado, escaneando Map.SpawnedFruits..."
+			lastAutoScan = 0
+			watchFruitFolder()
+			scanFruits()
+		else
+			state.fruitStatus = "Desativado"
+			state.fruitCurrent = nil
+			state.fruitPausedFarm = false
+		end
+	end)
+
+	bindLabel(fruitCard, function() return "Status: " .. state.fruitStatus end)
+	bindLabel(fruitCard, function()
+		local folder = getSpawnFolder()
+		return "Pasta Map.SpawnedFruits: " .. (folder and "encontrada" or "NAO encontrada")
+	end, true)
+	bindLabel(fruitCard, function() return "Frutas (Tools) na pasta: " .. #state.fruitList end)
+	bindLabel(fruitCard, function() return "Coletadas na sessao: " .. state.fruitCollected end, true)
+	bindLabel(fruitCard, function()
+		return "Alvo atual: " .. tostring(state.fruitCurrent and state.fruitCurrent.instance.Name or "nenhum")
+	end, true)
+	bindLabel(fruitCard, function()
+		return "Farm pausado por fruta: " .. (state.fruitPausedFarm and "SIM" or "nao")
+	end, true)
+
+	field(fruitCard, "Distancia p/ teleportar (studs)", state.fruitTeleportRange, function(text, box)
+		local number = tonumber(text)
+		if number then state.fruitTeleportRange = math.clamp(number, 3, 500) end
+		box.Text = tostring(state.fruitTeleportRange)
+	end)
+
+	field(fruitCard, "Scan automatico (segundos)", state.fruitScanInterval, function(text, box)
+		local number = tonumber(text)
+		if number then state.fruitScanInterval = math.clamp(number, 5, 300) end
+		box.Text = tostring(state.fruitScanInterval)
+	end)
+
+	button(fruitCard, "Escanear agora", function()
+		lastAutoScan = 0
+		watchFruitFolder()
+		scanFruits()
+		state.fruitStatus = "Escaneado: " .. #state.fruitList .. " frutas encontradas"
+	end)
+
+	button(fruitCard, "Zerar contador", function()
+		state.fruitCollected = 0
+	end)
+
+	button(fruitCard, "Retomar farm agora", function()
+		if state.fruitPausedFarm then
+			resumeFarmAfterFruit()
+			state.fruitStatus = "Farm retomado manualmente"
+		end
+	end)
+
+	local listCard = card(fruitPage, "Frutas em Map.SpawnedFruits")
+	local fruitListBox = listBox(listCard, 220)
+
+	local function refreshFruitList()
+		fruitListBox.clear()
+		if #state.fruitList == 0 then
+			local folder = getSpawnFolder()
+			if folder then
+				fruitListBox.addText("Nenhuma fruta em Map.SpawnedFruits agora.")
+			else
+				fruitListBox.addText("Pasta workspace.Map.SpawnedFruits nao encontrada.")
+			end
+			return
+		end
+		for _, fruit in ipairs(state.fruitList) do
+			local dist = "?"
+			local root = getPlayerRoot()
+			if root then dist = string.format("%.0f", (fruit.position - root.Position).Magnitude) end
+			fruitListBox.addItem(
+				fruit.instance.Name .. "  |  " .. fruit.kind .. "  |  " .. dist .. " studs",
+				false, function()
+					if teleportToTool(fruit.instance) then
+						state.fruitStatus = "Teleportado para: " .. fruit.instance.Name
+					end
+				end
+			)
+		end
+	end
+
+	button(listCard, "Atualizar lista", function()
+		scanFruits()
+		refreshFruitList()
+	end)
+
+	table.insert(liveFns, function()
+		if currentTab ~= "Frutas" then return end
+		if os.clock() - (state.fruitUILastRefresh or 0) > 2 then
+			state.fruitUILastRefresh = os.clock()
+			refreshFruitList()
+		end
+	end)
+
+	refreshFruitList()
+
+	table.insert(connections, {
+		Disconnect = function()
+			for _, connection in ipairs(fruitFolderConnections) do
+				pcall(function() connection:Disconnect() end)
+			end
+			table.clear(fruitFolderConnections)
+		end,
+	})
+end
+
+--==================================================
+-- STATS
+--==================================================
+do
+	local session = card(statsPage, "Sessao")
+
+	bindLabel(session, function() return "Tempo de sessao: " .. formatTime(os.clock() - state.sessionStart) end)
 	bindLabel(session, function() return "Tempo farmando: " .. formatTime(state.farmSeconds) end)
 	bindLabel(session, function()
 		local hours = state.farmSeconds / 3600
 		local rate = hours > 0.001 and math.floor(state.kills / hours) or 0
 		return "NPCs derrotados (estimativa): " .. state.kills .. "   |   ~" .. rate .. "/h"
 	end)
-	bindLabel(session, function() return "Missões concluídas: " .. state.questsCompleted end)
+	bindLabel(session, function() return "Missoes concluidas: " .. state.questsCompleted end)
+	bindLabel(session, function() return "Frutas coletadas: " .. state.fruitCollected end)
 
-	button(session, "Zerar contadores da sessão", function()
+	button(session, "Zerar contadores da sessao", function()
 		state.sessionStart = os.clock()
 		state.farmSeconds = 0
 		state.kills = 0
 		state.questsCompleted = 0
+		state.fruitCollected = 0
 		state.statBaseline = {}
 	end)
 
 	local statsCard = card(statsPage, "Stats do jogador")
-	label(statsCard, "Lê todos os valores dentro do jogador (leaderstats, Data, Stats...) e os atributos. Força, defesa e pontos aparecem primeiro. O valor entre parênteses é o ganho desde o início da sessão.", true)
+	label(statsCard, "Le todos os valores dentro do jogador (leaderstats, Data, Stats...) e os atributos.", true)
 
 	local statList = listBox(statsCard, 240)
 	local rows = {}
@@ -2334,7 +2890,7 @@ do
 		end
 
 		if #entries == 0 and not emptyRow then
-			emptyRow = statList.addText("Nenhum stat encontrado em leaderstats, Data, Stats ou atributos do jogador.")
+			emptyRow = statList.addText("Nenhum stat encontrado.")
 		elseif #entries > 0 and emptyRow then
 			emptyRow:Destroy()
 			emptyRow = nil
@@ -2344,19 +2900,15 @@ do
 	table.insert(liveFns, refreshGameStats)
 	refreshGameStats()
 
-	--==================================================
-	-- AUTO UPGRADE DE STATUS (card separado)
-	--==================================================
 	local autoStat = {
 		enabled = false,
-		delay = 0.6,
+		delay = 0.2,
 		status = "Desativado",
 		totalSent = 0,
 		order = { "Strength", "Defense", "Sword", "DevilFruit", "Geppo" },
 		weights = { Strength = 50, Defense = 30, Sword = 20, DevilFruit = 0, Geppo = 0 },
 	}
 
-	-- lê os pontos direto do texto da GUI de Stats do jogo ("Points:123")
 	local function getStatPoints()
 		local playerGui = player:FindFirstChild("PlayerGui")
 		local statsGui = playerGui and playerGui:FindFirstChild("Stats")
@@ -2413,7 +2965,7 @@ do
 				used += amount
 			end
 		end
-		plan[best] = (plan[best] or 0) + (points - used) -- sobra vai pro stat de maior peso
+		plan[best] = (plan[best] or 0) + (points - used)
 
 		for _, stat in ipairs(autoStat.order) do
 			if state.destroyed then return end
@@ -2435,16 +2987,15 @@ do
 				local points = getStatPoints()
 
 				if not points then
-					autoStat.status = "GUI de Stats não encontrada"
+					autoStat.status = "GUI de Stats nao encontrada"
 				elseif points <= 0 then
 					autoStat.status = "Sem pontos para distribuir"
 					lastPoints, stuck = -1, 0
 				else
-					-- pontos que não mudam = servidor recusando; espera mais
 					if points == lastPoints then
 						stuck += 1
 						if stuck >= 3 then
-							autoStat.status = "Servidor não aceitou, aguardando..."
+							autoStat.status = "Servidor nao aceitou, aguardando..."
 							task.wait(3)
 							stuck = 0
 						end
@@ -2461,22 +3012,22 @@ do
 	end)
 
 	local auto = card(statsPage, "Auto Upgrade de Status")
-	label(auto, "Distribui seus pontos sozinho, na proporção dos pesos abaixo. Peso 0 ignora o status. Para focar em um só, deixe os outros em 0.", true)
+	label(auto, "Distribui seus pontos sozinho, na proporcao dos pesos abaixo.", true)
 
 	toggle(auto, "Ativar auto upgrade", false, function(value)
 		autoStat.enabled = value
 		autoStat.status = value and "Iniciando..." or "Desativado"
 		if value and Networks then
-			pcall(function() Networks.Send("GetStats", "Load") end) -- atualiza os pontos
+			pcall(function() Networks.Send("GetStats", "Load") end)
 		end
 	end)
 
 	bindLabel(auto, function()
 		local points = getStatPoints()
-		return "Pontos disponíveis: " .. tostring(points or "?")
+		return "Pontos disponiveis: " .. tostring(points or "?")
 	end)
 	bindLabel(auto, function() return "Status: " .. autoStat.status end, true)
-	bindLabel(auto, function() return "Pontos enviados na sessão: " .. formatNumber(autoStat.totalSent) end, true)
+	bindLabel(auto, function() return "Pontos enviados na sessao: " .. formatNumber(autoStat.totalSent) end, true)
 
 	for _, stat in ipairs(autoStat.order) do
 		field(auto, "Peso: " .. stat, autoStat.weights[stat], function(text, box)
@@ -2488,7 +3039,7 @@ do
 
 	field(auto, "Intervalo (segundos)", autoStat.delay, function(text, box)
 		local number = tonumber(text)
-		if number then autoStat.delay = math.clamp(number, 0.2, 10) end
+		if number then autoStat.delay = math.clamp(number, 0.1, 10) end
 		box.Text = tostring(autoStat.delay)
 	end)
 
@@ -2500,18 +3051,19 @@ do
 	end)
 end
 
--- ILHAS (teleporte)
+--==================================================
+-- ILHAS
+--==================================================
 do
 	local islandSearch = ""
 	local showQuestNpcs = false
-	local customIslands = {} -- pontos salvos pelo jogador (valem só nesta sessão)
+	local customIslands = {}
 	local saveName = "Meu ponto"
 	local listSignature = nil
 	local lastRefresh = 0
 	local islandStatus = "Escolha um destino."
 	local islandList
 
-	-- limites (caixa) de cada ilha, calculados uma vez e guardados (o clique em "Atualizar" recalcula)
 	local boundsCache = setmetatable({}, { __mode = "k" })
 
 	local function getBounds(container)
@@ -2543,7 +3095,6 @@ do
 		return minV, maxV
 	end
 
-	-- ilhas = modelos/pastas dentro de workspace.Map (ou de uma pasta Islands/Island)
 	local function collectEntries()
 		updateQuestNpcCache()
 		local entries, seen = {}, {}
@@ -2560,7 +3111,7 @@ do
 			for _, child in ipairs(root:GetChildren()) do
 				local isContainer = child:IsA("Model") or child:IsA("Folder")
 				local ignored = child.Name == "QuestNpc" or child.Name == "Islands"
-					or child.Name == "Island" or child.Name == "Ilhas"
+					or child.Name == "Island" or child.Name == "Ilhas" or child.Name == "SpawnedFruits"
 
 				if isContainer and not ignored and not seen[child.Name] then
 					local minV, maxV = getBounds(child)
@@ -2571,7 +3122,6 @@ do
 						local center = (minV + maxV) / 2
 						local position, snap = Vector3.new(center.X, maxV.Y + 40, center.Z), true
 
-						-- se a ilha tem NPC de missão, vai para ele (ponto firme e seguro)
 						local bestNpc, bestDistance
 						for _, npc in pairs(questNpcCache) do
 							local p = npc.Position
@@ -2593,12 +3143,10 @@ do
 			end
 		end
 
-		-- pontos salvos pelo jogador
 		for _, saved in ipairs(customIslands) do
 			table.insert(entries, { Name = "⭐ " .. saved.Name, Position = saved.Position, Snap = false })
 		end
 
-		-- NPCs de missão (opcional)
 		if showQuestNpcs then
 			for _, npc in pairs(questNpcCache) do
 				table.insert(entries, {
@@ -2643,12 +3191,12 @@ do
 		end
 
 		if #visible == 0 then
-			islandList.addText("Nenhuma ilha encontrada em workspace.Map. Vá até a ilha e salve a posição em \"Salvar destino\".")
+			islandList.addText("Nenhuma ilha encontrada em workspace.Map. Va ate a ilha e salve a posicao em \"Salvar destino\".")
 		end
 	end
 
 	local destinations = card(islandPage, "Teleporte de ilha")
-	label(destinations, "Clique em um destino. O personagem fica parado até o chão carregar e só é solto quando estiver firme no mapa.", true)
+	label(destinations, "Clique em um destino. O personagem fica parado ate o chao carregar.", true)
 
 	searchBox(destinations, "Pesquisar destino...", "", function(value)
 		islandSearch = value
@@ -2662,25 +3210,25 @@ do
 		return "Teleporte: " .. (state.teleporting and "estabilizando no mapa..." or "livre")
 	end, true)
 
-	toggle(destinations, "Incluir NPCs de missão na lista", false, function(value)
+	toggle(destinations, "Incluir NPCs de missao na lista", false, function(value)
 		showQuestNpcs = value
 		refreshIslands(true)
 	end)
 
 	button(destinations, "Atualizar lista", function()
-		table.clear(boundsCache) -- recalcula o tamanho das ilhas
+		table.clear(boundsCache)
 		refreshIslands(true)
 	end)
 
 	local saveCard = card(islandPage, "Salvar destino")
-	label(saveCard, "Vá até a ilha, dê um nome e salve a posição. Depois ela aparece na lista acima (vale só até fechar o hub).", true)
+	label(saveCard, "Va ate a ilha, de um nome e salve a posicao.", true)
 
 	field(saveCard, "Nome do ponto", saveName, function(text, box)
 		if text ~= "" then saveName = text end
 		box.Text = saveName
 	end)
 
-	button(saveCard, "Salvar posição atual", function()
+	button(saveCard, "Salvar posicao atual", function()
 		local root = getPlayerRoot()
 		if not root then return end
 
@@ -2694,7 +3242,7 @@ do
 		state.keepOnMap = value
 	end)
 
-	label(safety, "O teleporte se repete sempre que o jogo te puxar de volta, até você ficar parado no destino pelo tempo abaixo.", true)
+	label(safety, "O teleporte se repete sempre que o jogo te puxar de volta, ate voce ficar parado no destino pelo tempo abaixo.", true)
 
 	field(safety, "Tempo parado p/ estabilizar (s)", state.stableSeconds, function(text, box)
 		local number = tonumber(text)
@@ -2702,25 +3250,24 @@ do
 		box.Text = tostring(state.stableSeconds)
 	end)
 
-	field(safety, "Distância p/ contar como voltou", state.stableTolerance, function(text, box)
+	field(safety, "Distancia p/ contar como voltou", state.stableTolerance, function(text, box)
 		local number = tonumber(text)
 		if number then state.stableTolerance = math.clamp(number, 5, 500) end
 		box.Text = tostring(state.stableTolerance)
 	end)
 
 	bindLabel(safety, function()
-		return "Teleporte: " .. (state.teleporting and "estabilizando, repetindo até parar de voltar..." or "livre")
+		return "Teleporte: " .. (state.teleporting and "estabilizando, repetindo ate parar de voltar..." or "livre")
 	end, true)
 
-	button(safety, "Voltar ao último ponto seguro", function()
+	button(safety, "Voltar ao ultimo ponto seguro", function()
 		if lastSafePosition then
 			stableTeleport(CFrame.new(lastSafePosition + Vector3.new(0, 5, 0)), false)
 		else
-			islandStatus = "Ainda não há ponto seguro guardado."
+			islandStatus = "Ainda nao ha ponto seguro guardado."
 		end
 	end)
 
-	-- só calcula quando a aba está aberta; na primeira vez monta a lista na hora
 	table.insert(liveFns, function()
 		if currentTab ~= "Ilhas" then return end
 
@@ -2731,7 +3278,9 @@ do
 	end)
 end
 
+--==================================================
 -- SCANNER
+--==================================================
 do
 	local scan = card(scannerPage, "Scanner de NPCs")
 	bindLabel(scan, function() return "Tipos: " .. #state.npcGroups .. "   |   NPCs: " .. #state.npcs end, true)
@@ -2757,9 +3306,177 @@ do
 	end)
 end
 
--- CONFIG
+--==================================================
+-- DEX
+--==================================================
 do
-	local config = card(configPage, "Configurações")
+	local dexState = {
+		entries = {},
+		search = "",
+		lastScan = 0,
+	}
+
+	local KEYWORDS = {
+		"dex", "fruit", "item", "monster", "npc", "island",
+		"skill", "codex", "collection", "weapon", "sword",
+	}
+
+	local function matchesKeyword(name)
+		local lower = name:lower()
+		for _, key in ipairs(KEYWORDS) do
+			if lower:find(key, 1, true) then return true end
+		end
+		return false
+	end
+
+	local function addEntry(name, source, value, kind)
+		table.insert(dexState.entries, { name = name, source = source, value = value, kind = kind })
+	end
+
+	local function scanContainer(container, sourceName, depth, maxDepth)
+		if not container or depth > (maxDepth or 2) then return end
+
+		for _, child in ipairs(container:GetChildren()) do
+			local isValue = child:IsA("ValueBase")
+			local isModule = child:IsA("ModuleScript")
+			local isModel = child:IsA("Model")
+
+			if isValue then
+				addEntry(child.Name, sourceName, child.Value, child.ClassName)
+			elseif isModule then
+				addEntry(child.Name, sourceName, "<ModuleScript>", "ModuleScript")
+			elseif isModel and matchesKeyword(child.Name) then
+				addEntry(child.Name, sourceName, "<Model>", "Model")
+			end
+
+			local ok, attrs = pcall(function() return child:GetAttributes() end)
+			if ok and attrs then
+				for attrName, attrValue in pairs(attrs) do
+					if typeof(attrValue) ~= "table" and typeof(attrValue) ~= "Instance" then
+						addEntry(child.Name .. "." .. attrName, sourceName, attrValue, "Attribute")
+					end
+				end
+			end
+
+			if depth < maxDepth and (child:IsA("Folder") or child:IsA("Model") or child:IsA("Configuration")) then
+				scanContainer(child, sourceName, depth + 1, maxDepth)
+			end
+		end
+	end
+
+	local function runDexScan()
+		table.clear(dexState.entries)
+
+		local RS = game:GetService("ReplicatedStorage")
+		scanContainer(RS, "ReplicatedStorage", 0, 2)
+
+		local map = workspace:FindFirstChild("Map")
+		if map then scanContainer(map, "workspace.Map", 0, 1) end
+
+		local skip = { PlayerGui = true, Backpack = true, PlayerScripts = true, StarterGear = true }
+		for _, child in ipairs(player:GetChildren()) do
+			if not skip[child.Name] then
+				scanContainer(child, "player." .. child.Name, 0, 1)
+			end
+		end
+		for attrName, attrValue in pairs(player:GetAttributes()) do
+			if typeof(attrValue) ~= "table" and typeof(attrValue) ~= "Instance" then
+				addEntry("player." .. attrName, "player", attrValue, "Attribute")
+			end
+		end
+
+		local ok, modules = pcall(function() return RS:GetDescendants() end)
+		if ok then
+			for _, inst in ipairs(modules) do
+				if inst:IsA("ModuleScript") and matchesKeyword(inst.Name) then
+					local okReq, result = pcall(function() return require(inst) end)
+					if okReq and typeof(result) == "table" then
+						for key, value in pairs(result) do
+							local kind = typeof(value)
+							if kind ~= "table" and kind ~= "Instance" and kind ~= "function" then
+								addEntry(inst.Name .. "." .. tostring(key), "require(" .. inst.Name .. ")", value, "Module")
+							elseif kind == "table" then
+								addEntry(inst.Name .. "." .. tostring(key), "require(" .. inst.Name .. ")", "<table>", "Module")
+							end
+						end
+					end
+				end
+			end
+		end
+
+		table.sort(dexState.entries, function(a, b) return a.name:lower() < b.name:lower() end)
+		dexState.lastScan = os.clock()
+	end
+
+	local dexCard = card(dexPage, "Leitor de Dex")
+	label(dexCard, "Varre ReplicatedStorage, workspace.Map, dados do jogador e ModuleScripts com nomes de dex/fruit/item/monster/npc/island/skill.", true)
+
+	local dexList = listBox(dexCard, 300)
+
+	local function refreshDexList()
+		dexList.clear()
+
+		local query = dexState.search:lower()
+		local shown = 0
+
+		for _, entry in ipairs(dexState.entries) do
+			local haystack = (entry.name .. " " .. entry.source .. " " .. tostring(entry.value)):lower()
+			if query == "" or haystack:find(query, 1, true) then
+				shown += 1
+				dexList.addItem(
+					entry.name .. "  (" .. entry.kind .. ")"
+						.. "\n   -> " .. entry.source
+						.. "  =  " .. tostring(entry.value),
+					false, nil, 46
+				)
+			end
+		end
+
+		if shown == 0 then
+			if #dexState.entries == 0 then
+				dexList.addText("Nada encontrado ainda. Clique em 'Atualizar Dex' abaixo.")
+			else
+				dexList.addText("Nenhum resultado para a busca.")
+			end
+		end
+	end
+
+	bindLabel(dexCard, function()
+		return "Entradas: " .. #dexState.entries
+			.. "   |   Ultima varredura: " .. (dexState.lastScan > 0 and formatTime(os.clock() - dexState.lastScan) .. " atras" or "nunca")
+	end, true)
+
+	searchBox(dexCard, "Pesquisar no dex...", "", function(value)
+		dexState.search = value
+		refreshDexList()
+	end)
+
+	button(dexCard, "Atualizar Dex", function()
+		runDexScan()
+		refreshDexList()
+	end)
+
+	button(dexCard, "Limpar filtro", function()
+		dexState.search = ""
+		refreshDexList()
+	end)
+
+	table.insert(liveFns, function()
+		if currentTab ~= "Dex" then return end
+		if dexState.lastScan == 0 then
+			runDexScan()
+			refreshDexList()
+		end
+	end)
+
+	refreshDexList()
+end
+
+--==================================================
+-- CONFIG
+--==================================================
+do
+	local config = card(configPage, "Configuracoes")
 
 	button(config, "Parar Auto Farm e acompanhamento", function() stopFarm() end)
 
@@ -2790,7 +3507,8 @@ table.insert(connections, RunService.Heartbeat:Connect(function(dt)
 
 	if state.farm then state.farmSeconds += dt end
 
-	-- ANTI-QUEDA: lembra o último ponto firme e volta para ele se cair no vazio
+	updateSilentAim()
+
 	if state.keepOnMap and not state.teleporting then
 		local character = player.Character
 		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
@@ -2800,14 +3518,23 @@ table.insert(connections, RunService.Heartbeat:Connect(function(dt)
 			if humanoid.FloorMaterial ~= Enum.Material.Air then
 				lastSafePosition = root.Position
 			elseif lastSafePosition
-				and (state.farm or state.autoQuest or os.clock() < state.guardUntil)
+				and (state.farm or state.autoQuest or state.autoFruit or os.clock() < state.guardUntil)
 				and root.Position.Y < lastSafePosition.Y - 250 then
 				stableTeleport(CFrame.new(lastSafePosition + Vector3.new(0, 5, 0)), false)
 			end
 		end
 	end
 
-	-- AUTO FARM: todos os NPCs com o nome escolhido, um de cada vez
+	-- SEGURA NO NPC durante a troca de missao: se o jogo puxar para longe, teleporta de novo
+	if state.autoQuest and state.questHoldPos
+		and os.clock() < (state.questHoldUntil or 0) and not state.teleporting then
+		local root = getPlayerRoot()
+
+		if root and (root.Position - state.questHoldPos).Magnitude > 12 then
+			stableTeleport(CFrame.new(state.questHoldPos), false)
+		end
+	end
+
 	if state.farm then
 		local npc = state.selectedNPC
 		local humanoid = npc and npc:FindFirstChildOfClass("Humanoid")
@@ -2830,7 +3557,6 @@ table.insert(connections, RunService.Heartbeat:Connect(function(dt)
 				searchTimer = 0
 			end
 
-			-- procura o próximo (imediato após uma morte, depois a cada 0,5 s)
 			searchTimer -= dt
 			if searchTimer <= 0 then
 				searchTimer = 0.5
@@ -2838,7 +3564,6 @@ table.insert(connections, RunService.Heartbeat:Connect(function(dt)
 			end
 			attackTimer = 0
 		else
-			-- voltou de uma morte ou o alvo está longe (outra ilha): teleporta para cima dele
 			local farmRoot = getPlayerRoot()
 			if farmRoot then
 				local flat = Vector3.new(
@@ -2871,7 +3596,7 @@ table.insert(connections, RunService.Heartbeat:Connect(function(dt)
 			attackTimer += dt
 			if attackTimer >= CONFIG.ATTACK_INTERVAL then
 				attackTimer = 0
-				activateSelectedTool()
+				activateWithAim()
 			end
 		end
 	else
@@ -2879,14 +3604,12 @@ table.insert(connections, RunService.Heartbeat:Connect(function(dt)
 		if followAlign then stopFollow() end
 	end
 
-	-- VIAGEM ATÉ O NPC DE MISSÃO
 	if state.autoQuest and state.questTraveling then
 		local playerRoot = getPlayerRoot()
 
 		if not playerRoot then
 			stopQuestTravel()
 		elseif state.questPendingName then
-			-- NPC de outra ilha: espera a ilha carregar
 			local name = state.questPendingName
 			local folder = getQuestNpcFolder()
 			local model = folder and folder:FindFirstChild(name)
@@ -2903,7 +3626,7 @@ table.insert(connections, RunService.Heartbeat:Connect(function(dt)
 			elseif os.clock() - (state.questPendingSince or 0) > 10 then
 				questNpcBlocked[name] = os.clock() + 30
 				stopQuestTravel()
-				state.questStatus = "NPC " .. name .. " não carregou, tentando outro..."
+				state.questStatus = "NPC " .. name .. " nao carregou, tentando outro..."
 			end
 		else
 			local npc = state.questNPC
@@ -2912,7 +3635,6 @@ table.insert(connections, RunService.Heartbeat:Connect(function(dt)
 			local promptPart = getPromptPart(prompt)
 
 			if not npcRoot or not promptPart then
-				-- o NPC ou o prompt descarregou: refaz a busca
 				stopQuestTravel()
 			else
 				local distance = (playerRoot.Position - promptPart.Position).Magnitude
@@ -2926,10 +3648,9 @@ table.insert(connections, RunService.Heartbeat:Connect(function(dt)
 					state.questTravelRetries = (state.questTravelRetries or 0) + 1
 
 					if state.questTravelRetries > 10 then
-						-- algo impede de ficar perto desse NPC: ignora ele por um tempo
 						questNpcBlocked[npc.Name] = os.clock() + 30
 						stopQuestTravel()
-						state.questStatus = "Não consegui chegar em " .. npc.Name .. ", tentando outro..."
+						state.questStatus = "Nao consegui chegar em " .. npc.Name .. ", tentando outro..."
 					else
 						teleportNearQuestNPC(playerRoot, promptPart, npcRoot)
 					end
@@ -2938,7 +3659,6 @@ table.insert(connections, RunService.Heartbeat:Connect(function(dt)
 		end
 	end
 
-	-- ALCANCE
 	local npcRoot = state.showRange and state.selectedNPC and getRoot(state.selectedNPC)
 	if npcRoot then
 		rangePart.Position = npcRoot.Position
@@ -2950,7 +3670,7 @@ table.insert(connections, RunService.Heartbeat:Connect(function(dt)
 end))
 
 --==================================================
--- TAREFAS PERIÓDICAS
+-- TAREFAS PERIODICAS
 --==================================================
 task.spawn(function()
 	while not state.destroyed do
@@ -2973,21 +3693,45 @@ task.spawn(function()
 	end
 end)
 
+-- MISSAO AUTOMATICA: busca de missao, deteccao de nivel novo e troca de missao
 task.spawn(function()
 	while not state.destroyed do
-		-- menu antigo que não resultou em missão: descarta para teleportar de novo
-		if state.questMenuData and not state.activeQuest
-			and os.clock() - (state.questMenuTime or 0) > 6 then
+		local now = os.clock()
+
+		-- menu antigo que nao resultou em nada: descarta para tentar de novo
+		local menuMaxAge = state.upgrading and 6 or 1.5
+		if state.questMenuData and (not state.activeQuest or state.upgrading)
+			and not state.pendingQuest
+			and now - (state.questMenuTime or 0) > menuMaxAge then
 			state.questMenuData = nil
 		end
 
-		if state.autoQuest
-			and not state.activeQuest
-			and not state.questMenuData
-			and not state.questTraveling
-			and not state.questInteractionBusy then
-			beginAutomaticQuest()
+		if state.autoQuest then
+			-- subiu de nivel e liberou missao melhor? inicia a troca sozinho
+			pcall(checkQuestUpgrade)
+
+			if state.upgrading then
+				if now - (state.upgradeStartedAt or now) > 90 then
+					-- demorou demais: desiste da troca e volta a farmar a missao atual
+					state.upgrading = false
+					state.pendingQuest = nil
+					state.questHoldUntil = 0
+					state.questStatus = "Troca de missao demorou, voltando ao farm..."
+					beginAutomaticQuest()
+				elseif not state.questTraveling and not state.questInteractionBusy
+					and not state.questMenuData and not state.pendingQuest
+					and not state.teleporting and now > (state.questHoldUntil or 0) then
+					-- ainda nao chegou no NPC: tenta de novo (teleporta ate ficar nele)
+					beginAutomaticQuest(true)
+				end
+			elseif not state.activeQuest
+				and not state.questMenuData
+				and not state.questTraveling
+				and not state.questInteractionBusy then
+				beginAutomaticQuest()
+			end
 		end
+
 		task.wait(1.5)
 	end
 end)
@@ -3018,7 +3762,6 @@ table.insert(connections, player.CharacterAdded:Connect(function()
 	task.wait(1)
 	if state.destroyed then return end
 
-	-- espera a Backpack nova e as ferramentas voltarem (até ~6 s), reencontra pelo nome salvo
 	player:WaitForChild("Backpack", 5)
 	watchBackpack()
 
@@ -3034,10 +3777,8 @@ table.insert(connections, player.CharacterAdded:Connect(function()
 	state.pendingTeleport = true
 
 	if state.autoQuest then
-		-- missão ativa: volta a farmar o alvo; senão volta ao NPC de missão
 		task.delay(0.5, beginAutomaticQuest)
 	elseif wasFarming then
-		-- farm manual: retoma no mesmo NPC escolhido
 		startFarm()
 	end
 end))
@@ -3052,6 +3793,10 @@ cleanup = function()
 	state.farm = false
 	state.autoQuest = false
 	state.debugEnabled = false
+	state.silentAim = false
+	state.autoFruit = false
+	state.fruitPausedFarm = false
+	state.upgrading = false
 
 	restoreNoclip()
 	restoreAllHitboxes()
@@ -3074,8 +3819,12 @@ end
 hub.close.MouseButton1Click:Connect(function() cleanup() end)
 
 --==================================================
--- INICIALIZAÇÃO
+-- INICIALIZACAO
 --==================================================
 scanNPCs()
 scanInventory()
-print("GLUE SEA HUB v3 carregado!")
+print("GLUE SEA HUB v3 [NO COOLDOWN + SILENT AIM + AUTO FRUTAS Map.SpawnedFruits] carregado!")
+print("  Silent aim via Networks.Send('AimUpdate', {P = posicaoNPC})")
+print("  Ataque: " .. CONFIG.ATTACK_INTERVAL .. "s | Skill: 0.1s | Upgrade: 0.2s")
+print("  Auto frutas: workspace.Map.SpawnedFruits (scan " .. state.fruitScanInterval .. "s, prioridade sobre farm)")
+print("  Missao automatica: troca de missao ao subir de nivel ATIVA")
