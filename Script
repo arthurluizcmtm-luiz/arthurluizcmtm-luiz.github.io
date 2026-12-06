@@ -1,5 +1,5 @@
 --[[
-    GLUE SEA HUB v3 — NO COOLDOWN + SILENT AIM + AUTO FRUTAS (Map.SpawnedFruits)
+    REAPER — NO COOLDOWN + SILENT AIM + AUTO FRUTAS (Map.SpawnedFruits)
     LocalScript -> StarterPlayer > StarterPlayerScripts
 
     Patches:
@@ -272,7 +272,7 @@ local function applyNoclip(dt)
 end
 
 local function needsNoclip()
-	return state.farm or state.questTraveling or state.autoQuest or state.autoFruit
+	return not state.islandTraveling and not state.flyActive and (state.farm or state.questTraveling or state.autoQuest or state.autoFruit)
 end
 
 table.insert(connections, RunService.Stepped:Connect(function(_, dt)
@@ -439,9 +439,13 @@ end
 --==================================================
 state.keepOnMap = true
 state.teleporting = false
+state.islandTraveling = false
+state.flyActive = false
 state.guardUntil = 0
-state.stableSeconds = 0.5
+state.stableSeconds = 3
 state.stableTolerance = 15
+state.questMoveEpoch = 0
+state.questTeleporting = false
 
 local rayParams = RaycastParams.new()
 rayParams.FilterType = Enum.RaycastFilterType.Exclude
@@ -456,16 +460,109 @@ local function findGround(position)
 	return workspace:Raycast(position + Vector3.new(0, 5, 0), Vector3.new(0, -3000, 0), rayParams)
 end
 
-local function stableTeleport(destination, snapToGround, probe, retarget)
+local function stableTeleport(destination, snapToGround, probe, retarget, islandArrival, questEpoch)
+	if state.flyActive then return false end
+	if islandArrival then
+		if state.teleporting or state.destroyed then return false end
+		local root = getPlayerRoot()
+		local character = player.Character
+		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+		if not root or not humanoid or humanoid.Health <= 0 then return false end
+		state.teleporting = true
+		state.islandTraveling = true
+		state.guardUntil = 0
+		state.islandTravelStatus = "Carregando destino..."
+		task.spawn(function()
+			local ok, err = pcall(function()
+				local position = probe or destination.Position
+				local function valid()
+					return not state.destroyed and player.Character == character
+						and getPlayerRoot() == root and humanoid.Health > 0
+				end
+				-- Carrega primeiro; nunca move para um marcador sem solo confirmado.
+				pcall(function() player:RequestStreamAroundAsync(position, 5) end)
+				if not valid() then return end
+				local params = RaycastParams.new()
+				params.FilterType = Enum.RaycastFilterType.Exclude
+				params.IgnoreWater = false
+				params.RespectCanCollide = true
+				local exclusions = {character, rangePart}
+				local map = workspace:FindFirstChild("Map")
+				local props = map and map:FindFirstChild("Props")
+				local markers = props and props:FindFirstChild("RequireLv")
+				if markers then table.insert(exclusions, markers) end
+				params.FilterDescendantsInstances = exclusions
+				-- Use the real destination height as a reference. Only accept solid floor.
+				local offsets = {Vector3.zero, Vector3.new(8,0,0), Vector3.new(-8,0,0),
+					Vector3.new(0,0,8), Vector3.new(0,0,-8), Vector3.new(16,0,0),
+					Vector3.new(-16,0,0), Vector3.new(0,0,16), Vector3.new(0,0,-16)}
+				local candidates = {}
+				local clearance = math.max(3, humanoid.HipHeight + root.Size.Y/2 + 0.5)
+				local function addGround(hit)
+					if not hit or hit.Normal.Y < 0.55 or hit.Material == Enum.Material.Water then return end
+					local target = hit.Position + Vector3.new(0, clearance, 0)
+					-- For known NPC/entrance heights do not silently select an unrelated roof or sea floor.
+					if not snapToGround and math.abs(target.Y - position.Y) > 20 then return end
+					for _, other in ipairs(candidates) do
+						if (other-target).Magnitude < 4 then return end
+					end
+					table.insert(candidates, target)
+				end
+				local deadline = os.clock() + 4
+				repeat
+					for _, offset in ipairs(offsets) do
+						local point = position + offset
+						addGround(workspace:Raycast(point + Vector3.new(0, 8, 0), Vector3.new(0,-32,0), params))
+						if snapToGround then
+							addGround(workspace:Raycast(point + Vector3.new(0, 24, 0), Vector3.new(0,-2048,0), params))
+						end
+					end
+					if #candidates == 0 then task.wait(0.2) end
+				until #candidates > 0 or not valid() or os.clock() >= deadline
+				if not valid() then return end
+				if #candidates == 0 then
+					state.islandTravelStatus = "Falha: solo nao encontrado perto da altura do destino."
+					return
+				end
+				table.sort(candidates, function(a,b) return (a-position).Magnitude < (b-position).Magnitude end)
+				-- Quatro movimentos com intervalo de 0.2s, sem estabilizacao.
+				local target = CFrame.new(candidates[1]) * destination.Rotation
+				for attempt = 1, 4 do
+					if not valid() then return end
+					root.AssemblyLinearVelocity = Vector3.zero
+					root.AssemblyAngularVelocity = Vector3.zero
+					root.CFrame = target
+					state.islandTravelStatus = "Teleportando: " .. attempt .. "/4"
+					if attempt < 4 then task.wait(0.2) end
+				end
+				state.islandTravelStatus = "4 tentativas executadas"
+			end)
+			state.islandTraveling = false
+			state.teleporting = false
+			if not ok then
+				state.islandTravelStatus = "Erro no teleporte"
+				warn("Reaper: erro no teleporte de ilha", err)
+			elseif state.islandTravelStatus == "Carregando destino..." or string.find(state.islandTravelStatus or "", "Teleportando:", 1, true) then
+				state.islandTravelStatus = "Teleporte cancelado"
+			end
+		end)
+		return true
+	end
 	if state.teleporting or state.destroyed then return false end
 
 	local playerRoot = getPlayerRoot()
 	if not playerRoot then return false end
 
 	state.teleporting = true
+	state.questTeleporting = questEpoch ~= nil
+	local function validMove()
+		return not state.destroyed and getPlayerRoot() == playerRoot
+			and (questEpoch == nil or (state.autoQuest and questEpoch == state.questMoveEpoch))
+	end
 
 	task.spawn(function()
 		local ok, err = pcall(function()
+			if not validMove() then return end
 			local position = probe or destination.Position
 
 			playerRoot.AssemblyLinearVelocity = Vector3.zero
@@ -473,14 +570,16 @@ local function stableTeleport(destination, snapToGround, probe, retarget)
 			playerRoot.Anchored = true
 
 			pcall(function() player:RequestStreamAroundAsync(position, 4) end)
+			if not validMove() then return end
 
 			local started = os.clock()
 			local ground = findGround(position)
 
-			while not ground and os.clock() - started < 5 and not state.destroyed do
+			while not ground and os.clock() - started < 5 and validMove() do
 				task.wait(0.15)
 				ground = findGround(position)
 			end
+			if not validMove() then return end
 
 			local root = getPlayerRoot()
 			if root ~= playerRoot then return end
@@ -500,8 +599,9 @@ local function stableTeleport(destination, snapToGround, probe, retarget)
 
 			while os.clock() - stableSince < state.stableSeconds
 				and os.clock() - loopStart < 20
-				and not state.destroyed do
+				and validMove() do
 				task.wait(0.1)
+				if not validMove() then return end
 
 				local current = getPlayerRoot()
 				if not current then return end
@@ -532,16 +632,16 @@ local function stableTeleport(destination, snapToGround, probe, retarget)
 				end
 			end
 
-			if ground then lastSafePosition = ground.Position + Vector3.new(0, 4, 0) end
+			if ground and validMove() then lastSafePosition = ground.Position + Vector3.new(0, 4, 0) end
 		end)
 
-		local root = getPlayerRoot()
-		if root then root.Anchored = false end
+		if playerRoot.Parent then playerRoot.Anchored = false end
 
 		state.teleporting = false
-		state.guardUntil = os.clock() + 20
+		state.questTeleporting = false
+		if validMove() then state.guardUntil = os.clock() + 20 end
 
-		if not ok then warn("Glue Sea: erro no teleporte:", err) end
+		if not ok then warn("Reaper: erro no teleporte:", err) end
 	end)
 
 	return true
@@ -712,9 +812,10 @@ local function huntMissingTargets()
 end
 
 local function startFarm()
+	if state.islandTraveling or state.flyActive then if ui.setFarmToggle then ui.setFarmToggle(false) end; return end
 	local targetName = state.questTargetName or state.selectedNPCName
 	if not targetName then
-		warn("Glue Sea: nenhum alvo selecionado.")
+		warn("Reaper: nenhum alvo selecionado.")
 		if ui.setFarmToggle then ui.setFarmToggle(false) end
 		return
 	end
@@ -745,7 +846,7 @@ do
 	local ok, result = pcall(function()
 		return require(ReplicatedStorage:WaitForChild("Networks", 10))
 	end)
-	if ok then Networks = result else warn("Glue Sea: nao foi possivel carregar Networks.") end
+	if ok then Networks = result else warn("Reaper: nao foi possivel carregar Networks.") end
 end
 
 --==================================================
@@ -780,23 +881,159 @@ local function sendSilentAim(position, force)
 end
 
 local function getSilentAimTarget()
-	if state.questTargetName then
-		local missionTargets = getTargets()
-		if #missionTargets > 0 then
-			local playerRoot = getPlayerRoot()
-			local best, bestDist
-			for _, npc in ipairs(missionTargets) do
-				local root = getRoot(npc)
-				if root then
-					local d = playerRoot and (root.Position - playerRoot.Position).Magnitude or 0
-					if not best or d < bestDist then best, bestDist = npc, d end
+	if not state.silentAim then return nil end
+	local quest = state.activeQuest
+	local wanted = state.questTargetName
+	local function normalize(name)
+		return name:lower():gsub("%s+", " "):match("^%s*(.-)%s*$")
+	end
+	local function baseName(name)
+		return (name:gsub("%s*%[%s*lv%.?%s*%d+%s*%]$", "")
+			:gsub("%s*%[%s*level%s*%d+%s*%]$", "")
+			:gsub("%s*%[%s*lvl%.?%s*%d+%s*%]$", ""))
+	end
+	local function finish(target)
+		if state.silentAimTarget ~= target then
+			state.lastAimPos = nil
+			state.lastAimSent = 0
+		end
+		state.silentAimTarget = target
+		return target
+	end
+
+	-- Missao ativa: nunca voltar a mirar no NPC antigo do farm.
+	if quest or wanted then
+		if state.upgrading or (quest and quest.Action == "Complete")
+			or type(wanted) ~= "string" or wanted == "" then
+			return finish(nil)
+		end
+		local key = normalize(wanted)
+		local function matches(npc)
+			if not isValidNPC(npc) then return false end
+			local name = normalize(npc.Name)
+			return name == key or (baseName(key) == key and baseName(name) == key)
+		end
+		-- Mantem a mira no mesmo NPC que o farm esta enfrentando, se for da missao.
+		if matches(state.selectedNPC) then return finish(state.selectedNPC) end
+		-- Evita alternar entre NPCs vivos da mesma missao e reduz varreduras.
+		if matches(state.silentAimTarget) then return state.silentAimTarget end
+		local now = os.clock()
+		if state.aimScanKey == key and now < (state.aimNextScan or 0) then
+			return finish(nil)
+		end
+		state.aimScanKey = key
+		state.aimNextScan = now + 0.15
+		local root = getPlayerRoot()
+		if not root then return finish(nil) end
+		local best, bestDistance
+		for npc in pairs(npcModels) do
+			if matches(npc) then
+				local npcRoot = getRoot(npc)
+				if npcRoot then
+					local distance = (npcRoot.Position - root.Position).Magnitude
+					if not best or distance < bestDistance then
+						best, bestDistance = npc, distance
+					end
 				end
 			end
-			if best then return best end
+		end
+		return finish(best)
+	end
+
+	-- Sem missao, preserva o comportamento de farm manual.
+	state.aimScanKey = nil
+	return finish(isValidNPC(state.selectedNPC) and state.selectedNPC or nil)
+end
+
+-- Integra a fonte de mira do SkillAimClient com o alvo atual do REAPER.
+-- Nao move o mouse, nao altera cooldowns, voo ou regras de habilidades.
+do
+	local originalSend, sendWrapper
+	local hooked = {}
+	local tried = {}
+	local function aimPosition()
+		if state.destroyed or not state.silentAim or state.islandTraveling
+			or state.questTraveling or state.upgrading then return nil end
+		local npc = getSilentAimTarget()
+		local part = npc and getRoot(npc)
+		if part and isValidNPC(npc) then
+			return part.Position + Vector3.new(0, 1.5, 0)
+		end
+		return nil
+	end
+
+	local function hookClient(module)
+		if tried[module] or not module:IsA("ModuleScript") or module.Name ~= "SkillAimClient" then return end
+		tried[module] = true
+		local ok, client = pcall(require, module)
+		if not ok or type(client) ~= "table" or type(client.OnCast) ~= "function" then return end
+		if hooked[client] then return end
+		local original = client.OnCast
+		local wrapper = function(skill, key, provider, ...)
+			if type(provider) ~= "function" or not aimPosition() then
+				return original(skill, key, provider, ...)
+			end
+			-- O cliente guarda este callback durante o tracking da habilidade.
+			return original(skill, key, function(...)
+				return aimPosition() or provider(...)
+			end, ...)
+		end
+		local installed = pcall(function() client.OnCast = wrapper end)
+		if installed and client.OnCast == wrapper then
+			hooked[client] = {original = original, wrapper = wrapper}
+			state.aimClientHooked = true
 		end
 	end
 
-	return state.selectedNPC
+	if Networks and type(Networks.Send) == "function" then
+		originalSend = Networks.Send
+		sendWrapper = function(event, data, ...)
+			if event == "AimUpdate" and type(data) == "table" then
+				local pos = aimPosition()
+				if pos then
+					local payload = table.clone(data)
+					payload.P = pos
+					return originalSend(event, payload, ...)
+				end
+			end
+			return originalSend(event, data, ...)
+		end
+		local ok = pcall(function() Networks.Send = sendWrapper end)
+		state.aimNetworkHooked = ok and Networks.Send == sendWrapper
+	end
+
+	local function watch(root)
+		if not root then return end
+		for _, module in ipairs(root:GetDescendants()) do
+			if module:IsA("ModuleScript") and module.Name == "SkillAimClient" then
+				task.defer(function() if not state.destroyed then hookClient(module) end end)
+			end
+		end
+		table.insert(connections, root.DescendantAdded:Connect(function(module)
+			if module:IsA("ModuleScript") and module.Name == "SkillAimClient" then
+				task.defer(function() if not state.destroyed then hookClient(module) end end)
+			end
+		end))
+	end
+	watch(ReplicatedStorage)
+	watch(player:FindFirstChild("PlayerScripts"))
+	watch(player:FindFirstChild("Backpack"))
+	local characterConnection = player.CharacterAdded:Connect(watch)
+	table.insert(connections, characterConnection)
+	watch(player.Character)
+
+	state.restoreAimIntegration = function()
+		for client, entry in pairs(hooked) do
+			pcall(function()
+				if client.OnCast == entry.wrapper then client.OnCast = entry.original end
+			end)
+		end
+		if Networks and originalSend then
+			pcall(function() if Networks.Send == sendWrapper then Networks.Send = originalSend end end)
+		end
+		state.aimClientHooked = false
+		state.aimNetworkHooked = false
+	end
 end
 
 local function updateSilentAim()
@@ -896,7 +1133,7 @@ local function sendQuestAccept(quest)
 	if not ok then
 		state.lastQuestRequest = nil
 		state.questStatus = "Erro ao solicitar missao"
-		warn("Glue Sea: erro ao aceitar missao:", err)
+		warn("Reaper: erro ao aceitar missao:", err)
 		return false
 	end
 
@@ -915,7 +1152,7 @@ local function cancelCurrentQuest()
 		state.questStatus = "Cancelando missao..."
 	else
 		state.questStatus = "Erro ao cancelar missao"
-		warn("Glue Sea: erro ao cancelar missao:", err)
+		warn("Reaper: erro ao cancelar missao:", err)
 	end
 end
 
@@ -931,13 +1168,10 @@ local function finishUpgrade()
 	state.questHoldUntil = 0
 end
 
--- segura o jogador no NPC enquanto cancela/pega a missao (se o jogo puxar, teleporta de novo)
+-- Apenas aguarda a resposta da missao; nao prende nem puxa o personagem.
 local function holdAtNpc()
-	local root = getPlayerRoot()
-	if root then
-		state.questHoldPos = root.Position
-		state.questHoldUntil = os.clock() + 10
-	end
+	state.questHoldPos = nil
+	state.questHoldUntil = os.clock() + 10
 end
 
 local function processQuestMenu(data)
@@ -965,6 +1199,8 @@ local function processQuestMenu(data)
 		local current = state.questTargetName
 
 		if current and current == chosenTarget then
+			state.questHoldUntil = 0
+			state.questHoldPos = nil
 			-- ja e a missao certa para o nivel
 			state.currentQuestNpcName = tostring(data.Npc)
 			state.currentQuestLevel = tonumber(chosen.Data.Level) or 0
@@ -972,6 +1208,8 @@ local function processQuestMenu(data)
 
 			if state.upgrading then
 				finishUpgrade()
+				beginAutomaticQuest()
+			elseif state.activeQuest then
 				beginAutomaticQuest()
 			end
 			return
@@ -1001,6 +1239,7 @@ end
 -- VIAGEM ATE O NPC DA MISSAO
 --==================================================
 local function stopQuestTravel()
+	state.questMoveEpoch += 1
 	state.questTraveling = false
 
 	if state.questTravelAlign then state.questTravelAlign:Destroy(); state.questTravelAlign = nil end
@@ -1074,7 +1313,7 @@ local function teleportNearQuestNPC(playerRoot, promptPart, npcRoot)
 	local offset = npcRoot.CFrame.LookVector * 4
 	local destination = Vector3.new(anchor.X + offset.X, anchor.Y + 2, anchor.Z + offset.Z)
 
-	stableTeleport(CFrame.lookAt(destination, Vector3.new(npcPosition.X, destination.Y, npcPosition.Z)), false)
+	stableTeleport(CFrame.lookAt(destination, Vector3.new(npcPosition.X, destination.Y, npcPosition.Z)), false, nil, nil, false, state.questMoveEpoch)
 end
 
 local function startQuestTravel(target)
@@ -1085,7 +1324,7 @@ local function startQuestTravel(target)
 		stopQuestTravel()
 		state.pendingTeleport = false
 
-		stableTeleport(CFrame.new(target.Position + Vector3.new(0, 8, 0)), false, target.Position)
+		stableTeleport(CFrame.new(target.Position + Vector3.new(0, 8, 0)), false, target.Position, nil, false, state.questMoveEpoch)
 
 		state.questPendingName = target.Name
 		state.questPendingSince = os.clock()
@@ -1141,7 +1380,7 @@ local function interactWithQuestPrompt()
 				prompt:InputHoldEnd()
 			end
 		end)
-		if not ok then warn("Glue Sea: falha ao interagir com o prompt:", err) end
+		if not ok then warn("Reaper: falha ao interagir com o prompt:", err) end
 
 		task.wait(2)
 		state.questInteractionBusy = false
@@ -1154,16 +1393,20 @@ end
 
 -- force = true: vai ate o NPC mesmo com missao ativa (usado na troca de missao)
 beginAutomaticQuest = function(force)
-	if not state.autoQuest then return end
+	if not state.autoQuest or state.islandTraveling or state.flyActive then return end
 	force = force or state.upgrading
 
 	if not force and state.activeQuest and state.questTargetName then
+		state.questHoldUntil = 0
+		state.questHoldPos = nil
+		stopQuestTravel()
 		state.questStatus = "Missao ativa: " .. state.questTargetName
 		state.selectedNPCName = state.questTargetName
 		startFarm()
 		return
 	end
 
+	if state.teleporting or os.clock() < (state.questHoldUntil or 0) then return end
 	local target = findQuestNPC()
 	if not target then
 		state.questStatus = "NPC de missao ou ProximityPrompt nao encontrado"
@@ -1268,7 +1511,9 @@ local function connectQuestNetworks()
 
 			if data.Action == "Start" or data.Action == "Update" then
 				state.activeQuest = data
-				state.questTargetName = getQuestTarget(data) or state.expectedTarget
+				state.questTargetName = getQuestTarget(data)
+					or (data.Action == "Update" and state.questTargetName)
+					or state.expectedTarget
 
 				-- a nova missao comecou: termina a troca e solta o jogador
 				if state.upgrading and not state.pendingQuest
@@ -1281,11 +1526,14 @@ local function connectQuestNetworks()
 					state.questStatus = "Em andamento: " .. state.questTargetName
 
 					if state.autoQuest and not state.upgrading then
+						state.questHoldUntil = 0
+						state.questHoldPos = nil
+						state.questMenuData = nil
 						stopQuestTravel()
 						state.selectedNPCName = state.questTargetName
 
 						task.defer(function()
-							if state.destroyed or not state.autoQuest then return end
+							if state.destroyed or not state.autoQuest or state.upgrading or not state.activeQuest or not state.questTargetName then return end
 							scanNPCs()
 							if not state.farm then startFarm() else selectNextTarget() end
 						end)
@@ -1495,9 +1743,68 @@ local function readGameStats()
 	return entries
 end
 
+local themeControl = {borders = setmetatable({}, {__mode = "k"}), bindings = setmetatable({}, {__mode = "k"}), hue = 0.72, sat = 0.63, val = 0.96, rgb = false, speed = 0.15}
+function themeControl.role(color)
+	if typeof(color) ~= "Color3" then return nil end
+	if color == THEME.accent then return "accent" end
+	if color == THEME.accent2 then return "accent2" end
+	return nil
+end
+function themeControl.bind(object, key, role)
+	local roles = themeControl.bindings[object]
+	if role then
+		if not roles then roles = {}; themeControl.bindings[object] = roles end
+		roles[key] = role
+	elseif roles then
+		roles[key] = nil
+	end
+end
+function themeControl.apply(h, saturation, brightness)
+	THEME.accent = Color3.fromHSV(h % 1, saturation, brightness)
+	THEME.accent2 = Color3.fromHSV((h + 0.075) % 1, saturation, math.max(0.12, brightness * 0.88))
+	for object, roles in pairs(themeControl.bindings) do
+		if object.Parent then
+			for key, role in pairs(roles) do
+				if role == "gradient" then
+					object[key] = ColorSequence.new(THEME.accent2, THEME.accent)
+				else
+					object[key] = THEME[role]
+				end
+			end
+		end
+	end
+	-- Thick window outlines: rainbow gradient in RGB mode, selected color otherwise.
+	local borderSequence
+	if themeControl.rgb then
+		local stops = {}
+		for i = 0, 6 do
+			stops[i + 1] = ColorSequenceKeypoint.new(i / 6, Color3.fromHSV((h + i / 6) % 1, saturation, brightness))
+		end
+		borderSequence = ColorSequence.new(stops)
+	end
+	for outline, gradient in pairs(themeControl.borders) do
+		if outline.Parent and gradient.Parent then
+			outline.Color = themeControl.rgb and Color3.new(1, 1, 1) or THEME.accent
+			if borderSequence then gradient.Color = borderSequence end
+			gradient.Enabled = themeControl.rgb
+		end
+	end
+	rangePart.Color = THEME.accent
+	if state.debugAdornment and state.debugAdornment.Parent then state.debugAdornment.Color3 = THEME.accent end
+end
 local function new(class, props, parent)
 	local object = Instance.new(class)
-	for key, value in pairs(props) do object[key] = value end
+	for key, value in pairs(props) do
+		object[key] = value
+		if key == "BackgroundColor3" or key == "TextColor3" or key == "ScrollBarImageColor3" or key == "Color" then
+			local role = themeControl.role(value)
+			if class == "UIGradient" and key == "Color" and typeof(value) == "ColorSequence" then
+				local keys = value.Keypoints
+				if #keys == 2 and keys[1].Value == THEME.accent2 and keys[2].Value == THEME.accent then role = "gradient" end
+			end
+			themeControl.bind(object, key, role)
+		end
+	end
 	object.Parent = parent
 	return object
 end
@@ -1516,16 +1823,26 @@ local function stroke(object, color, thickness, transparency)
 end
 
 local function tween(object, props, duration)
-	TweenService:Create(object, TweenInfo.new(duration or 0.15, Enum.EasingStyle.Quad), props):Play()
+	local animated = {}
+	for key, value in pairs(props) do
+		if key == "BackgroundColor3" or key == "TextColor3" or key == "Color" then
+			themeControl.bind(object, key, themeControl.role(value))
+			object[key] = value
+		else
+			animated[key] = value
+		end
+	end
+	if next(animated) then TweenService:Create(object, TweenInfo.new(duration or 0.15, Enum.EasingStyle.Quad), animated):Play() end
 end
 
 local function hoverable(button, base, over)
-	button.MouseEnter:Connect(function() tween(button, { BackgroundColor3 = over }) end)
-	button.MouseLeave:Connect(function() tween(button, { BackgroundColor3 = base }) end)
+	local baseRole, overRole = themeControl.role(base), themeControl.role(over)
+	button.MouseEnter:Connect(function() tween(button, { BackgroundColor3 = overRole and THEME[overRole] or over }) end)
+	button.MouseLeave:Connect(function() tween(button, { BackgroundColor3 = baseRole and THEME[baseRole] or base }) end)
 end
 
 local gui = new("ScreenGui", {
-	Name = "GlueSeaHub",
+	Name = "Reaper",
 	ResetOnSpawn = false,
 	ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
 }, player:WaitForChild("PlayerGui"))
@@ -1572,7 +1889,7 @@ local function topButton(parent, text, offset, color)
 		TextSize = 16,
 		AutoButtonColor = false,
 	}, parent)
-	round(btn, 8)
+	round(btn, 13)
 	hoverable(btn, color, color:Lerp(Color3.new(1, 1, 1), 0.2))
 	return btn
 end
@@ -1585,14 +1902,27 @@ local function makeWindow(titleText, width, height, position)
 		BorderSizePixel = 0,
 		ClipsDescendants = true,
 	}, gui)
-	round(frame, 14)
-	stroke(frame, THEME.accent, 1.5, 0.5)
+	round(frame, 24)
+	local outline = Instance.new("UIStroke")
+	outline.Name = "ReaperRGBOutline"
+	outline.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	outline.Color = THEME.accent
+	outline.Thickness = 5
+	outline.Transparency = 0
+	outline.Parent = frame
+	local rainbow = Instance.new("UIGradient")
+	rainbow.Name = "ReaperRGBGradient"
+	rainbow.Rotation = 35
+	rainbow.Enabled = false
+	rainbow.Parent = outline
+	themeControl.borders[outline] = rainbow
 
 	local bar = new("Frame", {
 		Size = UDim2.new(1, 0, 0, 46),
 		BackgroundColor3 = THEME.panel,
 		BorderSizePixel = 0,
 	}, frame)
+	round(bar, 24)
 	new("UIGradient", {
 		Color = ColorSequence.new(THEME.accent2, THEME.accent),
 		Transparency = NumberSequence.new(0.65),
@@ -1602,9 +1932,9 @@ local function makeWindow(titleText, width, height, position)
 		Size = UDim2.new(1, -120, 1, 0),
 		Position = UDim2.fromOffset(16, 0),
 		BackgroundTransparency = 1,
-		Text = titleText,
+		Text = titleText:gsub('<font color="#8b5cf6">(.-)</font>', "%1"),
 		RichText = true,
-		TextColor3 = THEME.text,
+		TextColor3 = THEME.accent,
 		Font = Enum.Font.GothamBold,
 		TextSize = 17,
 		TextXAlignment = Enum.TextXAlignment.Left,
@@ -1656,7 +1986,7 @@ local function card(page, titleText)
 		BackgroundColor3 = THEME.card,
 		BorderSizePixel = 0,
 	}, page)
-	round(frame, 10)
+	round(frame, 16)
 	stroke(frame)
 	new("UIListLayout", { Padding = UDim.new(0, 7), SortOrder = Enum.SortOrder.LayoutOrder }, frame)
 	new("UIPadding", {
@@ -1714,7 +2044,7 @@ local function button(parent, text, callback, danger)
 		TextSize = 13,
 		AutoButtonColor = false,
 	}, parent)
-	round(btn, 8)
+	round(btn, 13)
 	hoverable(btn, base, danger and Color3.fromRGB(150, 50, 78) or THEME.hover)
 	btn.MouseButton1Click:Connect(callback)
 	return btn
@@ -1727,7 +2057,7 @@ local function toggle(parent, text, initial, callback)
 		Text = "",
 		AutoButtonColor = false,
 	}, parent)
-	round(row, 8)
+	round(row, 12)
 
 	new("TextLabel", {
 		Size = UDim2.new(1, -64, 1, 0),
@@ -1804,7 +2134,7 @@ local function field(parent, text, default, callback)
 		TextSize = 13,
 		ClearTextOnFocus = false,
 	}, row)
-	round(box, 8)
+	round(box, 12)
 	local outline = stroke(box, THEME.accent, 1, 1)
 
 	box.Focused:Connect(function() outline.Transparency = 0.2 end)
@@ -1828,7 +2158,7 @@ local function searchBox(parent, placeholder, initial, callback)
 		TextXAlignment = Enum.TextXAlignment.Left,
 		ClearTextOnFocus = false,
 	}, parent)
-	round(box, 8)
+	round(box, 12)
 	new("UIPadding", { PaddingLeft = UDim.new(0, 10) }, box)
 	stroke(box, THEME.accent, 1, 1)
 
@@ -1875,7 +2205,7 @@ local function listBox(parent, height)
 			TextTruncate = itemHeight and Enum.TextTruncate.None or Enum.TextTruncate.AtEnd,
 			AutoButtonColor = false,
 		}, frame)
-		round(item, 6)
+		round(item, 10)
 		hoverable(item, base, selected and THEME.accent or THEME.hover)
 		if callback then item.MouseButton1Click:Connect(callback) end
 		return item
@@ -1902,17 +2232,21 @@ end
 -- JANELA PRINCIPAL
 --==================================================
 local hub = makeWindow(
-	"GLUE SEA  <font color=\"#8b5cf6\">HUB</font>  <font size=\"11\" color=\"#9690b6\">v3 NO CD + AIM + FRUTAS</font>",
+	"<font color=\"#8b5cf6\">REAPER</font>  <font size=\"11\" color=\"#9690b6\">v3 NO CD + AIM + FRUTAS</font>",
 	720, 480, UDim2.new(0.5, -440, 0.5, -240)
 )
 
-local sidebar = new("Frame", {
+local sidebar = new("ScrollingFrame", {
+	CanvasSize = UDim2.new(),
+	AutomaticCanvasSize = Enum.AutomaticSize.Y,
+	ScrollBarThickness = 3,
+	ScrollBarImageColor3 = THEME.accent,
 	Size = UDim2.new(0, 150, 1, -16),
 	Position = UDim2.fromOffset(8, 8),
 	BackgroundColor3 = THEME.panel,
 	BorderSizePixel = 0,
 }, hub.body)
-round(sidebar, 10)
+round(sidebar, 16)
 new("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder }, sidebar)
 new("UIPadding", {
 	PaddingTop = UDim.new(0, 8), PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8),
@@ -1943,7 +2277,7 @@ local function addTab(name, icon)
 	pages[name] = page
 
 	local button = new("TextButton", {
-		Size = UDim2.new(1, 0, 0, 36),
+		Size = UDim2.new(1, 0, 0, 34),
 		BackgroundColor3 = THEME.item,
 		Text = "   " .. icon .. "  " .. name,
 		TextColor3 = THEME.text,
@@ -1953,7 +2287,7 @@ local function addTab(name, icon)
 		AutoButtonColor = false,
 		LayoutOrder = #sidebar:GetChildren(),
 	}, sidebar)
-	round(button, 8)
+	round(button, 14)
 
 	local bar = new("Frame", {
 		Size = UDim2.fromOffset(3, 18),
@@ -1986,6 +2320,224 @@ local islandPage = addTab("Ilhas", "🏝")
 local dexPage = addTab("Dex", "📖")
 local configPage = addTab("Config", "⚙")
 
+-- REAPER AI: chat local, sem acesso automatico a dados do jogo.
+do
+    local page = addTab("REAPER AI", "AI")
+    local panel = card(page, "REAPER AI")
+    local status = label(panel, "Servidor local: aguardando mensagem", true)
+    label(panel, "Mensagens enviadas ao OpenRouter pelo servidor Python. Nao envie senhas ou dados pessoais.", true)
+    local history = new("ScrollingFrame", {
+        Size = UDim2.new(1, 0, 0, 190), BackgroundColor3 = THEME.panel,
+        BorderSizePixel = 0, CanvasSize = UDim2.new(),
+        AutomaticCanvasSize = Enum.AutomaticSize.Y, ScrollBarThickness = 4,
+        ScrollBarImageColor3 = THEME.accent,
+    }, panel)
+    round(history, 12)
+    local layout = new("UIListLayout", {Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder}, history)
+    new("UIPadding", {PaddingTop = UDim.new(0, 8), PaddingBottom = UDim.new(0, 8), PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8)}, history)
+    local input = new("TextBox", {
+        Size = UDim2.new(1, 0, 0, 52), BackgroundColor3 = THEME.item,
+        Text = "", PlaceholderText = "Digite sua mensagem...", ClearTextOnFocus = false,
+        TextColor3 = THEME.text, PlaceholderColor3 = THEME.sub, Font = Enum.Font.Gotham,
+        TextSize = 13, TextWrapped = true, MultiLine = true,
+    }, panel)
+    round(input, 10)
+    local function button(text, color)
+        local b = new("TextButton", {Size = UDim2.new(1, 0, 0, 30), BackgroundColor3 = color,
+            Text = text, TextColor3 = THEME.text, Font = Enum.Font.GothamBold, TextSize = 13}, panel)
+        round(b, 10)
+        return b
+    end
+    local send = button("Enviar", THEME.accent)
+    local clear = button("Limpar conversa", THEME.item)
+    local busy, generation, count = false, 0, 0
+    local rows = {}
+    local function append(who, message)
+        count += 1
+        local row = label(history, who .. ": " .. message)
+        row.LayoutOrder = count
+        table.insert(rows, row)
+        if #rows > 60 then table.remove(rows, 1):Destroy() end
+        task.defer(function()
+            if history.Parent then history.CanvasPosition = Vector2.new(0, math.max(0, layout.AbsoluteContentSize.Y - history.AbsoluteWindowSize.Y + 16)) end
+        end)
+    end
+    local http = game:GetService("HttpService")
+    local function submit()
+        if busy or state.destroyed then return end
+        local message = input.Text:match("^%s*(.-)%s*$")
+        if message == "" then return end
+        if #message > 2000 then status.Text = "Mensagem muito longa (limite: 2000 bytes)."; return end
+        -- Official Studio transport: a RemoteFunction implemented by the experience owner.
+        local bridge = ReplicatedStorage:FindFirstChild("ReaperAIChat")
+        if not bridge or not bridge:IsA("RemoteFunction") then
+            status.Text = "Conexao indisponivel: ponte ReaperAIChat ausente."
+            return
+        end
+        busy = true
+        local ticket = generation
+        input.Text = ""
+        append("Voce", message)
+        status.Text = "IA respondendo..."
+        send.Text = "Aguarde..."
+        task.spawn(function()
+            local ok, result = pcall(function() return bridge:InvokeServer(message) end)
+            if state.destroyed or not panel.Parent then return end
+            busy = false
+            send.Text = "Enviar"
+            if ticket ~= generation then status.Text = "Conversa limpa"; return end
+            if ok and type(result) == "table" and type(result.reply) == "string" then
+                append("REAPER AI", result.reply)
+                status.Text = "Conectado"
+            else
+                status.Text = "Falha na conexao com o servidor"
+                append("Sistema", "Nao foi possivel obter uma resposta.")
+            end
+        end)
+    end
+    table.insert(connections, send.Activated:Connect(submit))
+    table.insert(connections, clear.Activated:Connect(function()
+        generation += 1
+        for _, row in ipairs(rows) do row:Destroy() end
+        table.clear(rows)
+        status.Text = busy and "Aguardando requisicao anterior" or "Conversa limpa"
+    end))
+end
+
+
+--==================================================
+-- FLY LIVRE: FISICA LOCAL, SEM ALTERAR VALIDACAO DO SERVIDOR
+--==================================================
+do
+    local page = addTab("Fly", "✈")
+    local flight = {speed = 50, status = "Desativado"}
+    local setToggle
+
+    local function stopFlight(message)
+        local previous = flight.active
+        flight.active = nil
+        state.flyActive = false
+        if previous then
+            if previous.velocity then previous.velocity:Destroy() end
+            if previous.attachment then previous.attachment:Destroy() end
+            if previous.humanoid and previous.humanoid.Parent then
+                previous.humanoid.PlatformStand = previous.platformStand
+                previous.humanoid.AutoRotate = previous.autoRotate
+            end
+        end
+        flight.status = message or "Desativado"
+        if setToggle then setToggle(false) end
+    end
+
+    local function startFlight()
+        if state.destroyed or state.flyActive then return end
+        if state.teleporting or state.islandTraveling or state.questInteractionBusy then
+            stopFlight("Aguarde a viagem ou interacao atual terminar.")
+            return
+        end
+        local character = player.Character
+        local root = getPlayerRoot()
+        local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+        if not root or not humanoid or humanoid.Health <= 0 or root.Anchored or humanoid.SeatPart then
+            stopFlight("Personagem indisponivel para voo.")
+            return
+        end
+        -- Parar os movimentos do proprio hub antes de assumir o controle.
+        state.autoQuest = false
+        state.autoFruit = false
+        state.upgrading = false
+        state.pendingQuest = nil
+        state.questHoldPos = nil
+        state.questHoldUntil = 0
+        state.fruitPausedFarm = false
+        state.fruitWasFarming = false
+        state.fruitCurrent = nil
+        state.guardUntil = 0
+        state.questStatus = "Desativado"
+        state.fruitStatus = "Desativado"
+        stopFarm()
+        stopQuestTravel()
+        restoreNoclip()
+        if ui.setQuestToggle then ui.setQuestToggle(false) end
+        if ui.setFruitToggle then ui.setFruitToggle(false) end
+
+        local data = {root = root, humanoid = humanoid, character = character,
+            platformStand = humanoid.PlatformStand, autoRotate = humanoid.AutoRotate}
+        flight.active = data
+        local ok, err = pcall(function()
+            data.attachment = Instance.new("Attachment")
+            data.attachment.Name = "ReaperFlyAttachment"
+            data.attachment.Parent = root
+            data.velocity = Instance.new("LinearVelocity")
+            data.velocity.Name = "ReaperFlyVelocity"
+            data.velocity.Attachment0 = data.attachment
+            data.velocity.RelativeTo = Enum.ActuatorRelativeTo.World
+            data.velocity.VelocityConstraintMode = Enum.VelocityConstraintMode.Vector
+            data.velocity.MaxForce = math.max(10000, root.AssemblyMass * 1500)
+            data.velocity.VectorVelocity = Vector3.zero
+            data.velocity.Parent = root
+            humanoid.PlatformStand = true
+            humanoid.AutoRotate = false
+        end)
+        if not ok then
+            stopFlight("Falha ao iniciar voo.")
+            warn("Reaper Fly:", err)
+            return
+        end
+        state.flyActive = true
+        flight.status = "Voando"
+        if setToggle then setToggle(true) end
+    end
+
+    local control = card(page, "Voo livre")
+    label(control, "W A S D: mover | Espaco: subir | Ctrl: descer | N: ligar/desligar", true)
+    setToggle = toggle(control, "Ativar Fly", false, function(value)
+        if value then startFlight() else stopFlight() end
+    end)
+    field(control, "Velocidade (studs/s)", flight.speed, function(value, box)
+        local n = tonumber(value)
+        if n and n == n then flight.speed = math.clamp(n, 10, 150) end
+        box.Text = tostring(flight.speed)
+    end)
+    bindLabel(control, function() return "Status: " .. flight.status end)
+    label(control, "Voo local. O servidor pode limitar ou rejeitar o movimento. Farm, missoes e coleta automatica sao desligados ao iniciar.", true)
+    button(control, "Parar voo", function() stopFlight() end)
+
+    table.insert(connections, UserInputService.InputBegan:Connect(function(input, processed)
+        if processed or state.destroyed or UserInputService:GetFocusedTextBox() then return end
+        if input.KeyCode == Enum.KeyCode.N then
+            if state.flyActive then stopFlight() else startFlight() end
+        end
+    end))
+    table.insert(connections, RunService.Heartbeat:Connect(function()
+        local data = flight.active
+        if not data then return end
+        if state.destroyed or player.Character ~= data.character or not data.root.Parent
+            or data.humanoid.Health <= 0 or data.humanoid.SeatPart or data.root.Anchored
+            or not data.velocity or not data.velocity.Parent then
+            stopFlight("Voo encerrado.")
+            return
+        end
+        local camera = workspace.CurrentCamera
+        if not camera or UserInputService:GetFocusedTextBox() then
+            data.velocity.VectorVelocity = Vector3.zero
+            return
+        end
+        local function key(k) return UserInputService:IsKeyDown(k) and 1 or 0 end
+        local look = camera.CFrame.LookVector
+        local right = camera.CFrame.RightVector
+        local flatRight = Vector3.new(right.X, 0, right.Z)
+        if flatRight.Magnitude > 0.001 then flatRight = flatRight.Unit end
+        local direction = look * (key(Enum.KeyCode.W) - key(Enum.KeyCode.S))
+            + flatRight * (key(Enum.KeyCode.D) - key(Enum.KeyCode.A))
+            + Vector3.yAxis * (key(Enum.KeyCode.Space) - math.max(key(Enum.KeyCode.LeftControl), key(Enum.KeyCode.RightControl)))
+        data.velocity.VectorVelocity = direction.Magnitude > 0.001 and direction.Unit * flight.speed or Vector3.zero
+    end))
+    table.insert(connections, player.CharacterAdded:Connect(function() stopFlight("Voo encerrado no respawn.") end))
+    table.insert(connections, {Disconnect = function() stopFlight() end})
+end
+
+
 --==================================================
 -- JANELA DE MISSOES
 --==================================================
@@ -2012,6 +2564,7 @@ do
 	bindLabel(control, function() return "Status: " .. state.questStatus end)
 
 	ui.setQuestToggle = toggle(control, "Ativar missao automatica (+ noclip + aim)", false, function(value)
+		if value and state.flyActive then ui.setQuestToggle(false); return end
 		state.autoQuest = value
 
 		if value then
@@ -2152,12 +2705,17 @@ end
 --==================================================
 do
 	local aimCard = card(aimPage, "Silent Aim (via AimUpdate)")
-	label(aimCard, "Usa o remote AimUpdate do proprio jogo para mirar no NPC da missao/farm. O servidor confia no P enviado pelo cliente.", true)
+	label(aimCard, "Prioriza exclusivamente o NPC da missao ativa. Sem alvo valido, aguarda; sem missao, usa o alvo do farm manual.", true)
 
 	ui.setAimToggle = toggle(aimCard, "Ativar silent aim", state.silentAim, function(value)
 		state.silentAim = value
 		if not value then state.silentAimTarget = nil end
 	end)
+
+	bindLabel(aimCard, function()
+		return "SkillAimClient: " .. (state.aimClientHooked and "integrado" or "nao integrado")
+			.. " | AimUpdate: " .. (state.aimNetworkHooked and "integrado" or "original")
+	end, true)
 
 	bindLabel(aimCard, function()
 		return "Alvo atual: " .. tostring(state.silentAimTarget and state.silentAimTarget.Name or "nenhum")
@@ -2188,7 +2746,7 @@ do
 	end)
 
 	local info = card(aimPage, "Como funciona")
-	label(info, "1. Envia AimUpdate a cada frame.\n2. Antes de cada Activate() forca um envio extra.\n3. O servidor usa o P recebido para calcular o hit.\n4. Prioriza o NPC da missao; senao, o alvo do farm.", true)
+	label(info, "1. Envia AimUpdate a cada frame.\n2. Antes de cada Activate() forca um envio extra.\n3. A integracao tenta manter a mira no alvo durante o tracking. O hit depende do servidor.\n4. Com missao ativa, mira somente no NPC correspondente.\n5. Sem missao, usa o alvo do farm manual.", true)
 end
 
 --==================================================
@@ -2310,7 +2868,7 @@ do
 			if state.selectedNPC then
 				if state.hitboxExpansion > 0 then
 					if not expandHitbox(state.selectedNPC, state.hitboxExpansion) then
-						warn("Glue Sea: peca de hitbox nao encontrada no NPC.")
+						warn("Reaper: peca de hitbox nao encontrada no NPC.")
 					end
 				else
 					restoreHitbox(state.selectedNPC)
@@ -2411,7 +2969,7 @@ do
 		while not state.destroyed do
 			task.wait(autoSkill.interval)
 
-			if autoSkill.enabled and #autoSkill.keys > 0 then
+			if autoSkill.enabled and not state.flyActive and #autoSkill.keys > 0 then
 				local ready = not autoSkill.onlyWithTarget or (state.farm and state.selectedNPC ~= nil)
 
 				if ready and not UserInputService:GetFocusedTextBox() then
@@ -2472,6 +3030,106 @@ do
 		return "Teclas ativas: " .. table.concat(names, ", ")
 	end, true)
 	bindLabel(skill, function() return "Status: " .. autoSkill.status end, true)
+
+	-- Configuracao local das frutas: nao modifica a validacao do servidor.
+	do
+		local cd = {enabled = false, epoch = 0, path = "", saved = {}, status = "Desativado"}
+		local setToggle
+		local function restore()
+			cd.enabled = false
+			cd.epoch += 1
+			for entry, original in pairs(cd.saved) do
+				pcall(function() if entry.Cooldown == 0 then entry.Cooldown = original end end)
+			end
+			table.clear(cd.saved)
+			cd.status = "Desativado"
+			if setToggle then setToggle(false) end
+		end
+		state.restoreLocalCooldowns = restore
+
+		local function findExplicit(path)
+			path = path:match("^%s*(.-)%s*$")
+			path = path:gsub("^game[./]", ""):gsub("^ReplicatedStorage[./]", "")
+			local object = ReplicatedStorage
+			for name in path:gmatch("[^./]+") do
+				object = object and object:FindFirstChild(name)
+			end
+			return object and object:IsA("ModuleScript") and object or nil
+		end
+
+		local function isFruitConfig(data)
+			return type(data) == "table" and type(data.Goro) == "table"
+				and type(data.Goro.Skills) == "table" and type(data.Goro.Skills.Z) == "table"
+				and type(data.Goro.Skills.Z.Cooldown) == "number"
+				and type(data.Pika) == "table" and type(data.Pika.Skills) == "table"
+		end
+
+		local function apply(epoch, path)
+			local candidates = {}
+			if path:match("%S") then
+				local module = findExplicit(path)
+				if module then table.insert(candidates, module) end
+			else
+				local config = ReplicatedStorage:FindFirstChild("Config")
+				if config then
+					for _, module in ipairs(config:GetDescendants()) do
+						if module:IsA("ModuleScript") and module.Name:lower():find("fruit", 1, true) then
+							table.insert(candidates, module)
+						end
+					end
+				end
+			end
+			local function current()
+				return not state.destroyed and cd.enabled and cd.epoch == epoch
+			end
+			for _, module in ipairs(candidates) do
+				if not current() then return end
+				local ok, data = pcall(require, module)
+				if not current() then return end
+				if ok and isFruitConfig(data) then
+					local count = 0
+					for _, fruit in pairs(data) do
+						if type(fruit) == "table" and type(fruit.Skills) == "table" then
+							for _, entry in pairs(fruit.Skills) do
+								if type(entry) == "table" and type(entry.Cooldown) == "number" and cd.saved[entry] == nil then
+									local original = entry.Cooldown
+									local changed = pcall(function() entry.Cooldown = 0 end)
+									if changed and entry.Cooldown == 0 then
+										cd.saved[entry] = original
+										count += 1
+									end
+								end
+							end
+						end
+					end
+					if count > 0 then
+						cd.status = tostring(count) .. " skills configuradas localmente: " .. module.Name
+						return
+					end
+				end
+			end
+			if current() then
+				restore()
+				cd.status = "Modulo nao encontrado ou somente leitura. Informe o caminho correto."
+			end
+		end
+
+		local cooldownCard = card(farmPage, "No Cooldown local")
+		label(cooldownCard, "Zera Skills.Cooldown na tabela local de frutas. O servidor ainda pode impor a recarga.", true)
+		searchBox(cooldownCard, "Caminho do modulo (vazio = auto)", "", function(text)
+			cd.path = text
+		end)
+		setToggle = toggle(cooldownCard, "Ativar No Cooldown local", false, function(value)
+			if not value then restore(); return end
+			restore()
+			cd.enabled = true
+			setToggle(true)
+			cd.status = "Procurando configuracao de frutas..."
+			local epoch, path = cd.epoch, cd.path
+			task.spawn(apply, epoch, path)
+		end)
+		bindLabel(cooldownCard, function() return cd.status end, true)
+	end
 end
 
 --==================================================
@@ -2641,7 +3299,7 @@ do
 				watchFruitFolder()
 			end
 
-			if state.autoFruit then
+			if state.autoFruit and not state.islandTraveling and not state.flyActive then
 				if os.clock() - lastAutoScan >= state.fruitScanInterval then
 					lastAutoScan = os.clock()
 					scanFruits()
@@ -2684,7 +3342,9 @@ do
 							task.wait(0.4)
 						end
 
-						if not collectFruit(best.instance) then
+						if not state.autoFruit or state.islandTraveling or state.flyActive then
+							-- Manual travel cancelled this collection.
+						elseif not collectFruit(best.instance) then
 							state.fruitStatus = "Nao consegui coletar " .. best.instance.Name
 						else
 							state.fruitCollected += 1
@@ -2702,10 +3362,157 @@ do
 		end
 	end)
 
+	-- Radar visual independente: nao altera o atributo FruitRadar do jogo.
+	do
+		local radar = {enabled = false, alerts = true, folder = nil, marks = {}, seen = {}, pending = {}, links = {}, count = 0, elapsed = 0}
+		local playerGui = player:WaitForChild("PlayerGui")
+		local starterGui = game:GetService("StarterGui")
+
+		local function anchorFor(object)
+			if object:IsA("BasePart") then return object end
+			local handle = object:FindFirstChild("Handle")
+			if handle and handle:IsA("BasePart") then return handle end
+			if object:IsA("Model") and object.PrimaryPart then return object.PrimaryPart end
+			return object:FindFirstChildWhichIsA("BasePart", true)
+		end
+
+		local function remove(object)
+			local mark = radar.marks[object]
+			if not mark then return end
+			mark.gui:Destroy()
+			radar.marks[object] = nil
+			radar.count -= 1
+		end
+
+		local function disconnectFolder()
+			for _, link in ipairs(radar.links) do link:Disconnect() end
+			table.clear(radar.links)
+			for _, mark in pairs(radar.marks) do mark.gui:Destroy() end
+			table.clear(radar.marks)
+			table.clear(radar.seen)
+			table.clear(radar.pending)
+			radar.count = 0
+			radar.folder = nil
+		end
+
+		local function visible()
+			local hud = playerGui:FindFirstChild("Hud")
+			return hud ~= nil and hud:IsA("ScreenGui") and hud.Enabled
+				and not playerGui:FindFirstChild("MapCloseGui")
+		end
+
+		local function displayName(object)
+			return (object.Name:gsub("%s+Fruit%s*$", ""):gsub("%s+$", ""))
+		end
+
+		local function add(object, anchor)
+			local billboard = Instance.new("BillboardGui")
+			billboard.Name = "ReaperFruitRadarMarker"
+			billboard.Adornee = anchor
+			billboard.AlwaysOnTop = true
+			billboard.LightInfluence = 0
+			billboard.MaxDistance = math.huge
+			billboard.StudsOffsetWorldSpace = Vector3.new(0, 3, 0)
+			billboard.Size = UDim2.fromOffset(168, 56)
+			billboard.ResetOnSpawn = false
+			billboard.Enabled = visible()
+
+			local panel = new("Frame", {Size = UDim2.new(1, 0, 0, 42), BackgroundColor3 = THEME.bg,
+				BackgroundTransparency = 0.12, BorderSizePixel = 0}, billboard)
+			round(panel, 12)
+			local outline = new("UIStroke", {Color = THEME.accent, Thickness = 2}, panel)
+			local name = new("TextLabel", {Size = UDim2.new(1, -8, 0, 22), Position = UDim2.fromOffset(4, 2),
+				BackgroundTransparency = 1, Font = Enum.Font.GothamBold, TextSize = 13,
+				TextTruncate = Enum.TextTruncate.AtEnd, TextColor3 = THEME.accent, Text = displayName(object)}, panel)
+			local distance = new("TextLabel", {Size = UDim2.new(1, -8, 0, 16), Position = UDim2.fromOffset(4, 23),
+				BackgroundTransparency = 1, Font = Enum.Font.Gotham, TextSize = 11,
+				TextColor3 = THEME.text, Text = "-- m"}, panel)
+			local pin = new("Frame", {AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0.5, 0, 0, 46),
+				Size = UDim2.fromOffset(9, 9), Rotation = 45, BorderSizePixel = 0, BackgroundColor3 = THEME.accent}, billboard)
+			billboard.Parent = playerGui
+			radar.marks[object] = {gui = billboard, distance = distance, name = name, outline = outline, pin = pin}
+			radar.count += 1
+		end
+
+		local function attach(folder)
+			disconnectFolder()
+			radar.folder = folder
+			if not folder then return end
+			for _, object in ipairs(folder:GetChildren()) do radar.seen[object] = true end
+			table.insert(radar.links, folder.ChildAdded:Connect(function(object)
+				if not radar.enabled or radar.seen[object] then return end
+				radar.seen[object] = true
+				radar.pending[object] = true
+			end))
+			table.insert(radar.links, folder.ChildRemoved:Connect(function(object)
+				remove(object)
+				radar.seen[object] = nil
+				radar.pending[object] = nil
+			end))
+		end
+
+		local function update()
+			if not radar.enabled or state.destroyed then return end
+			local folder = getSpawnFolder()
+			if folder ~= radar.folder then attach(folder) end
+			if not folder then return end
+			local root = getPlayerRoot()
+			local show = visible()
+			for _, object in ipairs(folder:GetChildren()) do
+				local anchor = anchorFor(object)
+				if anchor then
+					if not radar.marks[object] then add(object, anchor) end
+					local mark = radar.marks[object]
+					mark.gui.Adornee = anchor
+					mark.gui.Enabled = show
+					mark.name.Text = displayName(object)
+					mark.distance.Text = root and (math.floor((anchor.Position - root.Position).Magnitude / 3.5) .. " m") or "-- m"
+					mark.outline.Color = THEME.accent
+					mark.name.TextColor3 = THEME.accent
+					mark.pin.BackgroundColor3 = THEME.accent
+					if radar.pending[object] then
+						radar.pending[object] = nil
+						if radar.alerts and show then
+							pcall(function() starterGui:SetCore("SendNotification", {
+								Title = "REAPER | Fruit Radar", Text = "Fruta apareceu: " .. displayName(object), Duration = 6}) end)
+						end
+					end
+				else
+					remove(object)
+				end
+			end
+		end
+
+		local radarCard = card(fruitPage, "Fruit Radar")
+		label(radarCard, "Marcadores locais de nome e distancia para frutas visiveis em Map.SpawnedFruits. Independente do Auto Fruit.", true)
+		toggle(radarCard, "Ativar radar visual", false, function(value)
+			radar.enabled = value
+			if value then update() else disconnectFolder() end
+		end)
+		toggle(radarCard, "Notificar novas frutas", true, function(value) radar.alerts = value end)
+		bindLabel(radarCard, function()
+			if not radar.enabled then return "Radar: desativado" end
+			if not radar.folder then return "Radar: aguardando pasta SpawnedFruits" end
+			return "Radar: " .. radar.count .. " frutas marcadas"
+		end, true)
+		table.insert(connections, RunService.Heartbeat:Connect(function(dt)
+			if not radar.enabled or state.destroyed then return end
+			radar.elapsed += dt
+			if radar.elapsed < 0.25 then return end
+			radar.elapsed = 0
+			update()
+		end))
+		table.insert(connections, {Disconnect = function()
+			radar.enabled = false
+			disconnectFolder()
+		end})
+	end
+
 	local fruitCard = card(fruitPage, "Auto Coletar Frutas (Map.SpawnedFruits)")
 	label(fruitCard, "Observa workspace.Map.SpawnedFruits. Frutas sao Tools. Ao aparecer fruta, o farm e PAUSADO, a fruta e coletada e o farm RETOMA. Scan automatico a cada 30s (configuravel).", true)
 
 	ui.setFruitToggle = toggle(fruitCard, "Ativar auto coletar frutas (prioridade)", false, function(value)
+		if value and state.flyActive then ui.setFruitToggle(false); return end
 		state.autoFruit = value
 		if value then
 			state.fruitStatus = "Ativado, escaneando Map.SpawnedFruits..."
@@ -2935,7 +3742,7 @@ do
 		end)
 
 		if not ok then
-			warn("Glue Sea: erro ao melhorar status:", err)
+			warn("Reaper: erro ao melhorar status:", err)
 			return false
 		end
 		autoStat.totalSent += amount
@@ -3056,108 +3863,77 @@ end
 --==================================================
 do
 	local islandSearch = ""
-	local showQuestNpcs = false
-	local customIslands = {}
-	local saveName = "Meu ponto"
 	local listSignature = nil
 	local lastRefresh = 0
 	local islandStatus = "Escolha um destino."
 	local islandList
 
-	local boundsCache = setmetatable({}, { __mode = "k" })
+	local useLevelMarkers = false
 
-	local function getBounds(container)
-		local cached = boundsCache[container]
-		if cached then return cached.min, cached.max end
-
+	local function getEntrance(island, isMarker)
+		if not island or not island.Parent then return nil end
+		if isMarker then
+			if not island:FindFirstChildWhichIsA("BasePart", true) then return nil end
+			return island:GetPivot().Position + Vector3.new(0, 5, 0), true
+		end
+		-- Prefer an explicit entrance when the actual island has one.
+		for _, name in ipairs({"Entrance", "IslandEntrance", "SpawnPoint", "Spawn", "Dock", "Pier", "Arrival", "Entrada"}) do
+			local marker = island:FindFirstChild(name, true)
+			if marker and marker:IsA("BasePart") then return marker.Position + Vector3.new(0, 5, 0), false end
+			if marker and marker:IsA("Model") then return marker:GetPivot().Position + Vector3.new(0, 5, 0), false end
+		end
+		-- Restore the original destination calculation, but only for real islands.
 		local minV, maxV
-		local count = 0
-
-		for _, descendant in ipairs(container:GetDescendants()) do
-			if descendant:IsA("BasePart") then
-				local p, half = descendant.Position, descendant.Size / 2
-				local lo = Vector3.new(p.X - half.X, p.Y - half.Y, p.Z - half.Z)
-				local hi = Vector3.new(p.X + half.X, p.Y + half.Y, p.Z + half.Z)
-
-				if minV then
-					minV = Vector3.new(math.min(minV.X, lo.X), math.min(minV.Y, lo.Y), math.min(minV.Z, lo.Z))
-					maxV = Vector3.new(math.max(maxV.X, hi.X), math.max(maxV.Y, hi.Y), math.max(maxV.Z, hi.Z))
-				else
-					minV, maxV = lo, hi
-				end
-
-				count += 1
-				if count >= 3000 then break end
+		for _, part in ipairs(island:GetDescendants()) do
+			if part:IsA("BasePart") and part.CanCollide then
+				local cf, half = part.CFrame, part.Size / 2
+				local r, u, l = cf.RightVector, cf.UpVector, cf.LookVector
+				local extent = Vector3.new(
+					math.abs(r.X)*half.X + math.abs(u.X)*half.Y + math.abs(l.X)*half.Z,
+					math.abs(r.Y)*half.X + math.abs(u.Y)*half.Y + math.abs(l.Y)*half.Z,
+					math.abs(r.Z)*half.X + math.abs(u.Z)*half.Y + math.abs(l.Z)*half.Z)
+				local lo, hi = part.Position - extent, part.Position + extent
+				minV = minV and Vector3.new(math.min(minV.X,lo.X),math.min(minV.Y,lo.Y),math.min(minV.Z,lo.Z)) or lo
+				maxV = maxV and Vector3.new(math.max(maxV.X,hi.X),math.max(maxV.Y,hi.Y),math.max(maxV.Z,hi.Z)) or hi
 			end
 		end
-
-		if minV then boundsCache[container] = { min = minV, max = maxV } end
-		return minV, maxV
+		if not minV then return nil end
+		local center = (minV + maxV)/2
+		-- Quest NPCs are only internal reference points, never list entries.
+		updateQuestNpcCache()
+		local nearest, distance
+		for _, npc in pairs(questNpcCache) do
+			local p = npc.Position
+			if p.X >= minV.X and p.X <= maxV.X and p.Z >= minV.Z and p.Z <= maxV.Z and p.Y >= minV.Y-10 and p.Y <= maxV.Y+10 then
+				local d = Vector3.new(p.X-center.X,0,p.Z-center.Z).Magnitude
+				if not distance or d < distance then nearest, distance = p, d end
+			end
+		end
+		if nearest then return nearest + Vector3.new(0, 3, 0), false end
+		return Vector3.new(center.X,maxV.Y+40,center.Z), true
 	end
 
 	local function collectEntries()
-		updateQuestNpcCache()
 		local entries, seen = {}, {}
-
-		local roots = {}
 		local map = workspace:FindFirstChild("Map")
-		if map then table.insert(roots, map) end
-		for _, name in ipairs({ "Islands", "Island", "Ilhas" }) do
-			local found = (map and map:FindFirstChild(name)) or workspace:FindFirstChild(name)
-			if found then table.insert(roots, found) end
-		end
-
-		for _, root in ipairs(roots) do
-			for _, child in ipairs(root:GetChildren()) do
-				local isContainer = child:IsA("Model") or child:IsA("Folder")
-				local ignored = child.Name == "QuestNpc" or child.Name == "Islands"
-					or child.Name == "Island" or child.Name == "Ilhas" or child.Name == "SpawnedFruits"
-
-				if isContainer and not ignored and not seen[child.Name] then
-					local minV, maxV = getBounds(child)
-
-					if minV then
-						seen[child.Name] = true
-
-						local center = (minV + maxV) / 2
-						local position, snap = Vector3.new(center.X, maxV.Y + 40, center.Z), true
-
-						local bestNpc, bestDistance
-						for _, npc in pairs(questNpcCache) do
-							local p = npc.Position
-							if p.X >= minV.X and p.X <= maxV.X and p.Z >= minV.Z and p.Z <= maxV.Z then
-								local distance = Vector3.new(p.X - center.X, 0, p.Z - center.Z).Magnitude
-								if not bestNpc or distance < bestDistance then
-									bestNpc, bestDistance = npc, distance
-								end
-							end
-						end
-
-						if bestNpc then
-							position, snap = bestNpc.Position + Vector3.new(0, 3, 0), false
-						end
-
-						table.insert(entries, { Name = "🏝 " .. child.Name, Position = position, Snap = snap })
-					end
+		local props = map and map:FindFirstChild("Props")
+		local markers = props and props:FindFirstChild("RequireLv")
+		local islands = map and map:FindFirstChild("Islands")
+		local function add(folder, isMarker)
+			if not folder then return end
+			for _, child in ipairs(folder:GetChildren()) do
+				local validType = child:IsA("Model") or (not isMarker and child:IsA("Folder"))
+				if validType and not seen[child.Name] then
+					seen[child.Name] = true
+					table.insert(entries, {Name = "🏝 " .. child.Name, Island = child, IsMarker = isMarker})
 				end
 			end
 		end
-
-		for _, saved in ipairs(customIslands) do
-			table.insert(entries, { Name = "⭐ " .. saved.Name, Position = saved.Position, Snap = false })
+		if useLevelMarkers then add(markers, true) else add(islands, false) end
+		if #entries == 0 then
+			if useLevelMarkers then add(islands, false) else add(markers, true) end
 		end
-
-		if showQuestNpcs then
-			for _, npc in pairs(questNpcCache) do
-				table.insert(entries, {
-					Name = "NPC " .. npc.Name .. "  |  Nv " .. tostring(npc.Required),
-					Position = npc.Position + Vector3.new(0, 3, 0),
-					Snap = false,
-				})
-			end
-		end
-
-		table.sort(entries, function(a, b) return a.Name:lower() < b.Name:lower() end)
+		table.sort(entries, function(a,b) return a.Name:lower() < b.Name:lower() end)
 		return entries
 	end
 
@@ -3182,7 +3958,40 @@ do
 
 		for _, entry in ipairs(visible) do
 			islandList.addItem(entry.Name, false, function()
-				if stableTeleport(CFrame.new(entry.Position), entry.Snap) then
+				local position, snap
+				for _, current in ipairs(collectEntries()) do
+					if current.Name == entry.Name then position, snap = getEntrance(current.Island, current.IsMarker); break end
+				end
+				if not position then
+					islandStatus = "Entrada nao identificada."
+					return
+				end
+				if state.flyActive then
+					islandStatus = "Desative o Fly antes de teleportar."
+					return
+				end
+				if state.teleporting then
+					islandStatus = "Aguarde o teleporte atual terminar."
+					return
+				end
+				-- Viagem manual tem prioridade; nao reativar automacoes na ilha antiga.
+				state.autoQuest = false
+				state.autoFruit = false
+				state.pendingQuest = nil
+				state.upgrading = false
+				state.questHoldUntil = 0
+				state.questHoldPos = nil
+				state.questStatus = "Desativado"
+				state.fruitCurrent = nil
+				state.fruitPausedFarm = false
+				state.fruitWasFarming = false
+				state.fruitStatus = "Desativado"
+				stopQuestTravel()
+				stopFarm()
+				restoreNoclip()
+				if ui.setQuestToggle then ui.setQuestToggle(false) end
+				if ui.setFruitToggle then ui.setFruitToggle(false) end
+				if stableTeleport(CFrame.new(position), snap, position, nil, true) then
 					islandStatus = "Teleportando para: " .. entry.Name
 				else
 					islandStatus = "Aguarde o teleporte atual terminar."
@@ -3191,12 +4000,12 @@ do
 		end
 
 		if #visible == 0 then
-			islandList.addText("Nenhuma ilha encontrada em workspace.Map. Va ate a ilha e salve a posicao em \"Salvar destino\".")
+			islandList.addText("Nenhuma ilha encontrada em Map.Islands ou Props.RequireLv.")
 		end
 	end
 
 	local destinations = card(islandPage, "Teleporte de ilha")
-	label(destinations, "Clique em um destino. O personagem fica parado ate o chao carregar.", true)
+	label(destinations, "Ilhas reais por padrao. Use os marcadores RequireLv apenas se desejar.", true)
 
 	searchBox(destinations, "Pesquisar destino...", "", function(value)
 		islandSearch = value
@@ -3207,57 +4016,27 @@ do
 
 	bindLabel(destinations, function() return "Status: " .. islandStatus end, true)
 	bindLabel(destinations, function()
-		return "Teleporte: " .. (state.teleporting and "estabilizando no mapa..." or "livre")
+		return "Teleporte: " .. (state.islandTravelStatus or "livre")
 	end, true)
 
-	toggle(destinations, "Incluir NPCs de missao na lista", false, function(value)
-		showQuestNpcs = value
+	toggle(destinations, "Usar marcadores RequireLv", false, function(value)
+		useLevelMarkers = value
 		refreshIslands(true)
 	end)
 
 	button(destinations, "Atualizar lista", function()
-		table.clear(boundsCache)
 		refreshIslands(true)
 	end)
 
-	local saveCard = card(islandPage, "Salvar destino")
-	label(saveCard, "Va ate a ilha, de um nome e salve a posicao.", true)
-
-	field(saveCard, "Nome do ponto", saveName, function(text, box)
-		if text ~= "" then saveName = text end
-		box.Text = saveName
-	end)
-
-	button(saveCard, "Salvar posicao atual", function()
-		local root = getPlayerRoot()
-		if not root then return end
-
-		table.insert(customIslands, { Name = saveName, Position = root.Position })
-		islandStatus = "Salvo: " .. saveName
-		refreshIslands(true)
-	end)
-
-	local safety = card(islandPage, "Estabilidade")
+	local safety = card(islandPage, "Protecao")
 	toggle(safety, "Manter no mapa (anti-queda)", state.keepOnMap, function(value)
 		state.keepOnMap = value
 	end)
 
-	label(safety, "O teleporte se repete sempre que o jogo te puxar de volta, ate voce ficar parado no destino pelo tempo abaixo.", true)
-
-	field(safety, "Tempo parado p/ estabilizar (s)", state.stableSeconds, function(text, box)
-		local number = tonumber(text)
-		if number then state.stableSeconds = math.clamp(number, 0.3, 10) end
-		box.Text = tostring(state.stableSeconds)
-	end)
-
-	field(safety, "Distancia p/ contar como voltou", state.stableTolerance, function(text, box)
-		local number = tonumber(text)
-		if number then state.stableTolerance = math.clamp(number, 5, 500) end
-		box.Text = tostring(state.stableTolerance)
-	end)
+	label(safety, "4 tentativas com intervalo de 0.2s, sem estabilizacao.", true)
 
 	bindLabel(safety, function()
-		return "Teleporte: " .. (state.teleporting and "estabilizando, repetindo ate parar de voltar..." or "livre")
+		return "Teleporte: " .. (state.islandTravelStatus or "livre")
 	end, true)
 
 	button(safety, "Voltar ao ultimo ponto seguro", function()
@@ -3476,6 +4255,116 @@ end
 -- CONFIG
 --==================================================
 do
+	local appearance = card(configPage, "Aparencia / RGB")
+	label(appearance, "Arraste as bolinhas para escolher a cor. RGB anima o destaque e a borda da janela.", true)
+	local h, saturation, brightness = THEME.accent:ToHSV()
+	themeControl.hue, themeControl.sat, themeControl.val = h, saturation, brightness
+	local rgbHue = h
+	local picker = new("Frame", {Size = UDim2.new(1,0,0,220), BackgroundTransparency = 1}, appearance)
+	-- Picker components are deliberately not bound to the changing accent.
+	local function raw(class, props, parent)
+		local obj = Instance.new(class)
+		for k,v in pairs(props) do obj[k] = v end
+		obj.Parent = parent
+		return obj
+	end
+	local sv = raw("Frame", {Size = UDim2.new(1,-36,0,160), Position = UDim2.fromOffset(0,0), BackgroundColor3 = Color3.fromHSV(h,1,1), BorderSizePixel=0, Active=true}, picker)
+	round(sv,8)
+	local white = raw("Frame", {Size=UDim2.fromScale(1,1),BackgroundColor3=Color3.new(1,1,1),BorderSizePixel=0}, sv)
+	round(white,8)
+	raw("UIGradient", {Transparency=NumberSequence.new(0,1)}, white)
+	local black = raw("Frame", {Size=UDim2.fromScale(1,1),BackgroundColor3=Color3.new(0,0,0),BorderSizePixel=0}, sv)
+	round(black,8)
+	raw("UIGradient", {Rotation=90,Transparency=NumberSequence.new(1,0)}, black)
+	local hueBar = raw("Frame", {Size=UDim2.fromOffset(22,160),Position=UDim2.new(1,-25,0,0),BackgroundColor3=Color3.new(1,1,1),BorderSizePixel=0,Active=true}, picker)
+	round(hueBar,8)
+	local keys = {}
+	for i=0,6 do keys[i+1]=ColorSequenceKeypoint.new(i/6,Color3.fromHSV((i/6)%1,1,1)) end
+	raw("UIGradient", {Rotation=90,Color=ColorSequence.new(keys)}, hueBar)
+	local function handle(parent, size)
+		local knob = raw("Frame", {Size=UDim2.fromOffset(size,size),AnchorPoint=Vector2.new(0.5,0.5),BackgroundTransparency=1,ZIndex=5}, parent)
+		round(knob,size/2)
+		raw("UIStroke",{Color=Color3.new(0,0,0),Thickness=3},knob)
+		raw("UIStroke",{Color=Color3.new(1,1,1),Thickness=1.5},knob)
+		return knob
+	end
+	local svKnob, hueKnob = handle(sv,15),handle(hueBar,16)
+	local preview = raw("Frame", {Size=UDim2.fromOffset(42,32),Position=UDim2.fromOffset(0,177),BackgroundColor3=THEME.accent,BorderSizePixel=0},picker)
+	round(preview,7)
+	local hex = raw("TextLabel", {Name="ThemeHexPreview",Size=UDim2.new(1,-54,0,32),Position=UDim2.fromOffset(54,177),BackgroundTransparency=1,TextColor3=THEME.text,Font=Enum.Font.GothamMedium,TextSize=13,TextXAlignment=Enum.TextXAlignment.Left},picker)
+	local function display(hue)
+		sv.BackgroundColor3=Color3.fromHSV(hue,1,1)
+		svKnob.Position=UDim2.fromScale(themeControl.sat,1-themeControl.val)
+		hueKnob.Position=UDim2.fromScale(0.5,hue)
+		local c=THEME.accent
+		preview.BackgroundColor3=c
+		hex.Text=string.format("#%02X%02X%02X  |  HSV %d / %d%% / %d%%",math.round(c.R*255),math.round(c.G*255),math.round(c.B*255),math.round(hue*360),math.round(themeControl.sat*100),math.round(themeControl.val*100))
+	end
+	local setRgb
+	local function choose(area, position)
+		local size=area.AbsoluteSize
+		if size.X<=0 or size.Y<=0 then return end
+		local p=area.AbsolutePosition
+		local x=math.clamp((position.X-p.X)/size.X,0,1)
+		local y=math.clamp((position.Y-p.Y)/size.Y,0,1)
+		if themeControl.rgb then
+			themeControl.rgb=false
+			themeControl.hue=rgbHue
+			if setRgb then setRgb(false) end
+		end
+		if area==sv then themeControl.sat=x; themeControl.val=1-y else themeControl.hue=math.min(y,0.9999) end
+		themeControl.apply(themeControl.hue,themeControl.sat,themeControl.val)
+		display(themeControl.hue)
+	end
+	local dragging, touchInput
+	for _,area in ipairs({sv,hueBar}) do
+		local inputLayer = raw("TextButton", {Size=UDim2.fromScale(1,1),BackgroundTransparency=1,Text="",AutoButtonColor=false,ZIndex=6},area)
+		inputLayer.InputBegan:Connect(function(input)
+			if input.UserInputType==Enum.UserInputType.MouseButton1 or input.UserInputType==Enum.UserInputType.Touch then
+				dragging=area; touchInput=input.UserInputType==Enum.UserInputType.Touch and input or nil
+				configPage.ScrollingEnabled=false
+				choose(area,input.Position)
+			end
+		end)
+	end
+	table.insert(connections,UserInputService.InputChanged:Connect(function(input)
+		if dragging and ((not touchInput and input.UserInputType==Enum.UserInputType.MouseMovement) or input==touchInput) then choose(dragging,input.Position) end
+	end))
+	table.insert(connections,UserInputService.InputEnded:Connect(function(input)
+		if dragging and (input==touchInput or (not touchInput and input.UserInputType==Enum.UserInputType.MouseButton1)) then dragging=nil; touchInput=nil; configPage.ScrollingEnabled=true end
+	end))
+	setRgb=toggle(appearance,"RGB animado",false,function(value)
+		themeControl.rgb=value
+		if value then
+			rgbHue=themeControl.hue
+			if themeControl.sat < 0.15 then themeControl.sat = 0.8 end
+			if themeControl.val < 0.25 then themeControl.val = 0.9 end
+			themeControl.apply(rgbHue,themeControl.sat,themeControl.val)
+			display(rgbHue)
+		else themeControl.hue=rgbHue; themeControl.apply(rgbHue,themeControl.sat,themeControl.val); display(rgbHue) end
+	end)
+	field(appearance,"Velocidade RGB",themeControl.speed,function(text,box)
+		local n=tonumber(text)
+		if n then themeControl.speed=math.clamp(n,0.02,1) end
+		box.Text=tostring(themeControl.speed)
+	end)
+	button(appearance,"Restaurar cor original",function()
+		themeControl.rgb=false; setRgb(false)
+		themeControl.hue,themeControl.sat,themeControl.val=Color3.fromRGB(139,92,246):ToHSV()
+		themeControl.apply(themeControl.hue,themeControl.sat,themeControl.val)
+		display(themeControl.hue)
+	end)
+	display(h)
+	local elapsed=0
+	table.insert(connections,RunService.Heartbeat:Connect(function(dt)
+		if state.destroyed or not themeControl.rgb then elapsed=0; return end
+		elapsed+=dt
+		if elapsed<0.08 then return end
+		rgbHue=(rgbHue+elapsed*themeControl.speed)%1; elapsed=0
+		themeControl.apply(rgbHue,themeControl.sat,themeControl.val)
+		if currentTab=="Config" then display(rgbHue) end
+	end))
+
 	local config = card(configPage, "Configuracoes")
 
 	button(config, "Parar Auto Farm e acompanhamento", function() stopFarm() end)
@@ -3496,6 +4385,379 @@ end
 
 setTab("Home")
 
+-- Localizacao da interface (somente textos visiveis).
+do
+    local service = game:GetService("LocalizationService")
+    local locale = (player.LocaleId or service.RobloxLocaleId or "en-us"):lower()
+    local lang = locale:sub(1, 2)
+    local rows = {
+        {"Aparencia / RGB", "Aparencia / RGB", "Appearance / RGB", "Apariencia / RGB"},
+        {"RGB animado", "RGB animado", "Animated RGB", "RGB animado"},
+        {"Velocidade RGB", "Velocidade RGB", "RGB speed", "Velocidad RGB"},
+        {"Restaurar cor original", "Restaurar cor original", "Restore original color", "Restaurar color original"},
+        {"4 tentativas executadas", "4 tentativas executadas", "4 attempts executed", "4 intentos ejecutados"},
+        {"4 tentativas com intervalo de 0.2s, sem estabilizacao.", "4 tentativas com intervalo de 0.2s, sem estabilizacao.", "4 attempts at 0.2s intervals, no stabilization.", "4 intentos con intervalo de 0.2s, sin estabilizacion."},
+        {"Protecao", "Protecao", "Protection", "Proteccion"},
+        {"Carregando destino", "Carregando destino", "Loading destination", "Cargando destino"},
+        {"Falha: solo nao encontrado", "Falha: solo nao encontrado", "Failed: ground not found", "Error: suelo no encontrado"},
+        {"Verificando chegada", "Verificando chegada", "Checking arrival", "Verificando llegada"},
+        {"Chegada confirmada", "Chegada confirmada", "Arrival confirmed", "Llegada confirmada"},
+        {"Estabilizando no destino", "Estabilizando no destino", "Stabilizing at destination", "Estabilizando en destino"},
+        {"Largura", "Largura", "Width", "Anchura"},
+        {"Profundidade", "Profundidade", "Depth", "Profundidad"},
+        {"Missao", "Missao", "Quest", "Misión"},
+        {"Troca de missao", "Troca de missao", "Quest switching", "Cambio de misión"},
+        {"Nenhuma missao ativa.", "Nenhuma missao ativa.", "No active quest.", "No hay misión activa."},
+        {"NPCs vivos com esse nome", "NPCs vivos com esse nome", "Living NPCs with this name", "NPC vivos con este nombre"},
+        {"Atacando agora", "Atacando agora", "Attacking now", "Atacando ahora"},
+        {"Status da missao", "Status da missao", "Quest status", "Estado de misión"},
+        {"Tipos de NPC", "Tipos de NPC", "NPC types", "Tipos de NPC"},
+        {"Frutas (Tools) em Map.SpawnedFruits", "Frutas (Tools) em Map.SpawnedFruits", "Fruits (Tools) in Map.SpawnedFruits", "Frutas (Tools) en Map.SpawnedFruits"},
+        {"Envios na sessao", "Envios na sessao", "Updates this session", "Envíos de la sesión"},
+        {"Distancia minima", "Distancia minima", "Minimum distance", "Distancia mínima"},
+        {"Nenhum NPC encontrado.", "Nenhum NPC encontrado.", "No NPC found.", "No se encontró ningún NPC."},
+        {"Nome selecionado", "Nome selecionado", "Selected name", "Nombre seleccionado"},
+        {"Nenhuma ferramenta encontrada.", "Nenhuma ferramenta encontrada.", "No tool found.", "No se encontró ninguna herramienta."},
+        {"Nao consegui apertar a tecla (VirtualInputManager bloqueado)", "Nao consegui apertar a tecla (VirtualInputManager bloqueado)", "Could not press the key (VirtualInputManager blocked)", "No se pudo pulsar la tecla (VirtualInputManager bloqueado)"},
+        {"Aguardando alvo...", "Aguardando alvo...", "Waiting for target...", "Esperando objetivo..."},
+        {"Teclas ativas", "Teclas ativas", "Active keys", "Teclas activas"},
+        {"Pasta Map.SpawnedFruits", "Pasta Map.SpawnedFruits", "Map.SpawnedFruits folder", "Carpeta Map.SpawnedFruits"},
+        {"Frutas (Tools) na pasta", "Frutas (Tools) na pasta", "Fruits (Tools) in folder", "Frutas (Tools) en la carpeta"},
+        {"Coletadas na sessao", "Coletadas na sessao", "Collected this session", "Recolectadas en la sesión"},
+        {"Farm pausado por fruta", "Farm pausado por fruta", "Farming paused for fruit", "Farm pausado por fruta"},
+        {"frutas encontradas", "frutas encontradas", "fruits found", "frutas encontradas"},
+        {"Nenhuma fruta em Map.SpawnedFruits agora.", "Nenhuma fruta em Map.SpawnedFruits agora.", "No fruit in Map.SpawnedFruits right now.", "No hay frutas en Map.SpawnedFruits ahora."},
+        {"Pasta workspace.Map.SpawnedFruits nao encontrada.", "Pasta workspace.Map.SpawnedFruits nao encontrada.", "workspace.Map.SpawnedFruits folder not found.", "Carpeta workspace.Map.SpawnedFruits no encontrada."},
+        {"Tempo de sessao", "Tempo de sessao", "Session time", "Tiempo de sesión"},
+        {"Tempo farmando", "Tempo farmando", "Farming time", "Tiempo de farm"},
+        {"NPCs derrotados (estimativa)", "NPCs derrotados (estimativa)", "NPCs defeated (estimated)", "NPC derrotados (estimación)"},
+        {"Missoes concluidas", "Missoes concluidas", "Quests completed", "Misiones completadas"},
+        {"Frutas coletadas", "Frutas coletadas", "Fruits collected", "Frutas recolectadas"},
+        {"Nenhum stat encontrado.", "Nenhum stat encontrado.", "No stat found.", "No se encontró ninguna estadística."},
+        {"Pontos disponiveis", "Pontos disponiveis", "Available points", "Puntos disponibles"},
+        {"Pontos enviados na sessao", "Pontos enviados na sessao", "Points sent this session", "Puntos enviados en la sesión"},
+        {"Escolha um destino.", "Escolha um destino.", "Choose a destination.", "Elige un destino."},
+        {"Teleportando para", "Teleportando para", "Teleporting to", "Teletransportando a"},
+        {"Aguarde o teleporte atual terminar.", "Aguarde o teleporte atual terminar.", "Wait for the current teleport to finish.", "Espera a que termine el teletransporte actual."},
+        {"Nenhuma ilha encontrada em workspace.Map. Va ate a ilha e salve a posicao em \"Salvar destino\".", "Nenhuma ilha encontrada em workspace.Map. Va ate a ilha e salve a posicao em \"Salvar destino\".", "No island found in workspace.Map. Go to the island and save its position in \"Save destination\".", "No se encontró ninguna isla en workspace.Map. Ve a la isla y guarda su posición en \"Guardar destino\"."},
+        {"Pesquisar destino...", "Pesquisar destino...", "Search destination...", "Buscar destino..."},
+        {"estabilizando no mapa...", "estabilizando no mapa...", "stabilizing on map...", "estabilizando en el mapa..."},
+        {"estabilizando, repetindo ate parar de voltar...", "estabilizando, repetindo ate parar de voltar...", "stabilizing, retrying until stable...", "estabilizando, repitiendo hasta estabilizarse..."},
+        {"Ainda nao ha ponto seguro guardado.", "Ainda nao ha ponto seguro guardado.", "No safe point saved yet.", "Todavía no hay un punto seguro guardado."},
+        {"Nada encontrado ainda. Clique em 'Atualizar Dex' abaixo.", "Nada encontrado ainda. Clique em 'Atualizar Dex' abaixo.", "Nothing found yet. Click 'Refresh Dex' below.", "Todavía no se encontró nada. Pulsa 'Actualizar Dex' abajo."},
+        {"Nenhum resultado para a busca.", "Nenhum resultado para a busca.", "No search results.", "No hay resultados de búsqueda."},
+        {"Ultima varredura", "Ultima varredura", "Last scan", "Último escaneo"},
+        {"Pesquisar no dex...", "Pesquisar no dex...", "Search Dex...", "Buscar en Dex..."},
+        {"nunca", "nunca", "never", "nunca"},
+        {"Auto Frutas", "Auto Frutas", "Auto Fruits", "Frutas automáticas"},
+        {"v3 NO CD + AIM + FRUTAS", "v3 NO CD + AIM + FRUTAS", "v3 NO CD + AIM + FRUITS", "v3 NO CD + AIM + FRUTAS"},
+        {"Ativar missao automatica (+ noclip + aim)", "Ativar missao automatica (+ noclip + aim)", "Enable automatic quests (+ noclip + aim)", "Activar misiones automáticas (+ noclip + aim)"},
+        {"Silent Aim (via AimUpdate)", "Silent Aim (via AimUpdate)", "Silent Aim (via AimUpdate)", "Silent Aim (via AimUpdate)"},
+        {"Taxa de envio (por segundo)", "Taxa de envio (por segundo)", "Update rate (per second)", "Frecuencia de envío (por segundo)"},
+        {"Auto Farm (+ silent aim)", "Auto Farm (+ silent aim)", "Auto Farm (+ silent aim)", "Auto Farm (+ silent aim)"},
+        {"Altura do acompanhamento", "Altura do acompanhamento", "Follow Height", "Altura de seguimiento"},
+        {"Raio da visualizacao", "Raio da visualizacao", "Visualization Radius", "Radio de visualización"},
+        {"Hitbox", "Hitbox", "Hitbox", "Hitbox"},
+        {"Expansao por eixo", "Expansao por eixo", "Expansion per axis", "Expansión por eje"},
+        {"Restaurar tamanho 5 × 5 × 5", "Restaurar tamanho 5 × 5 × 5", "Reset size to 5 × 5 × 5", "Restablecer tamaño a 5 × 5 × 5"},
+        {"Auto Skill", "Auto Skill", "Auto Skill", "Habilidades automáticas"},
+        {"Teclas das skills", "Teclas das skills", "Skill keys", "Teclas de habilidades"},
+        {"Intervalo entre skills (s)", "Intervalo entre skills (s)", "Skill interval (s)", "Intervalo entre habilidades (s)"},
+        {"Tempo segurando a tecla (s)", "Tempo segurando a tecla (s)", "Key hold duration (s)", "Duración de pulsación (s)"},
+        {"Auto Coletar Frutas (Map.SpawnedFruits)", "Auto Coletar Frutas (Map.SpawnedFruits)", "Automatic fruit collection (Map.SpawnedFruits)", "Recolección automática de frutas (Map.SpawnedFruits)"},
+        {"Ativar auto coletar frutas (prioridade)", "Ativar auto coletar frutas (prioridade)", "Enable automatic fruit collection (priority)", "Activar recolección automática de frutas (prioridad)"},
+        {"Distancia p/ teleportar (studs)", "Distancia p/ teleportar (studs)", "Teleport distance (studs)", "Distancia de teletransporte (studs)"},
+        {"Scan automatico (segundos)", "Scan automatico (segundos)", "Automatic scan (seconds)", "Escaneo automático (segundos)"},
+        {"Frutas em Map.SpawnedFruits", "Frutas em Map.SpawnedFruits", "Fruits in Map.SpawnedFruits", "Frutas en Map.SpawnedFruits"},
+        {"Peso: ", "Peso: ", "Weight: ", "Peso: "},
+        {"Intervalo (segundos)", "Intervalo (segundos)", "Interval (seconds)", "Intervalo (segundos)"},
+        {"Nome do ponto", "Nome do ponto", "Waypoint name", "Nombre del punto"},
+        {"Manter no mapa (anti-queda)", "Manter no mapa (anti-queda)", "Stay on map (fall protection)", "Permanecer en el mapa (protección contra caídas)"},
+        {"Tempo parado p/ estabilizar (s)", "Tempo parado p/ estabilizar (s)", "Stabilization time (s)", "Tiempo de estabilización (s)"},
+        {"Distancia p/ contar como voltou", "Distancia p/ contar como voltou", "Return detection distance", "Distancia de detección de retorno"},
+        {"Prioriza exclusivamente o NPC da missao ativa. Sem alvo valido, aguarda; sem missao, usa o alvo do farm manual.", "Prioriza exclusivamente o NPC da missao ativa. Sem alvo valido, aguarda; sem missao, usa o alvo do farm manual.", "Targets only the active quest NPC. Waits if no valid target exists; without a quest, uses the manual farm target.", "Apunta solo al NPC de la misión activa. Espera si no hay objetivo válido; sin misión, usa el objetivo del farm manual."},
+        {"1. Envia AimUpdate a cada frame.\n2. Antes de cada Activate() forca um envio extra.\n3. A integracao tenta manter a mira no alvo durante o tracking. O hit depende do servidor.\n4. Com missao ativa, mira somente no NPC correspondente.\n5. Sem missao, usa o alvo do farm manual.", "1. Envia AimUpdate a cada frame.\n2. Antes de cada Activate() forca um envio extra.\n3. A integracao tenta manter a mira no alvo durante o tracking. O hit depende do servidor.\n4. Com missao ativa, mira somente no NPC correspondente.\n5. Sem missao, usa o alvo do farm manual.", "1. Sends AimUpdate each frame.\n2. Sends an extra update before each Activate().\n3. Integration keeps tracking on the target when available. Hits depend on the server.\n4. Targets only the active quest NPC.\n5. Without a quest, uses the manual farm target.", "1. Envía AimUpdate cada fotograma.\n2. Envía una actualización extra antes de Activate().\n3. La integracion mantiene el seguimiento del objetivo si esta disponible. El impacto depende del servidor.\n4. Apunta solo al NPC de la misión activa.\n5. Sin misión, usa el objetivo del farm manual."},
+        {"O farm ataca TODOS os NPCs com o nome escolhido, sempre o mais proximo. Silent aim mira no NPC da missao automaticamente.", "O farm ataca TODOS os NPCs com o nome escolhido, sempre o mais proximo. Silent aim mira no NPC da missao automaticamente.", "Farming attacks all NPCs with the selected name, nearest first. Silent aim automatically targets the quest NPC.", "El farm ataca a todos los NPC con el nombre elegido, primero el más cercano. Silent aim apunta al NPC de misión."},
+        {"Aperta as teclas das skills em sequencia. Forca o AimUpdate antes de cada skill.", "Aperta as teclas das skills em sequencia. Forca o AimUpdate antes de cada skill.", "Presses skill keys in sequence. Forces AimUpdate before each skill.", "Pulsa las teclas de habilidades en secuencia. Fuerza AimUpdate antes de cada habilidad."},
+        {"Observa workspace.Map.SpawnedFruits. Frutas sao Tools. Ao aparecer fruta, o farm e PAUSADO, a fruta e coletada e o farm RETOMA. Scan automatico a cada 30s (configuravel).", "Observa workspace.Map.SpawnedFruits. Frutas sao Tools. Ao aparecer fruta, o farm e PAUSADO, a fruta e coletada e o farm RETOMA. Scan automatico a cada 30s (configuravel).", "Watches workspace.Map.SpawnedFruits. Fruits are Tools. Farming pauses when a fruit appears, collects it and resumes. Automatic scan every 30s (configurable).", "Observa workspace.Map.SpawnedFruits. Las frutas son Tools. El farm se pausa al aparecer una fruta, la recoge y se reanuda. Escaneo automático cada 30 s (configurable)."},
+        {"A chegada a ilha precisa ser confirmada antes da estabilizacao.", "A chegada a ilha precisa ser confirmada antes da estabilizacao.", "Teleport repeats whenever the game pulls you back, until you remain at the destination for the time below.", "El teletransporte se repite cuando el juego te devuelve, hasta permanecer en el destino durante el tiempo indicado."},
+        {"Varre ReplicatedStorage, workspace.Map, dados do jogador e ModuleScripts com nomes de dex/fruit/item/monster/npc/island/skill.", "Varre ReplicatedStorage, workspace.Map, dados do jogador e ModuleScripts com nomes de dex/fruit/item/monster/npc/island/skill.", "Scans ReplicatedStorage, workspace.Map, player data and ModuleScripts named dex/fruit/item/monster/npc/island/skill.", "Escanea ReplicatedStorage, workspace.Map, datos del jugador y ModuleScripts con nombres dex/fruit/item/monster/npc/island/skill."},
+        {"Le todos os valores dentro do jogador (leaderstats, Data, Stats...) e os atributos.", "Le todos os valores dentro do jogador (leaderstats, Data, Stats...) e os atributos.", "Reads all values within the player (leaderstats, Data, Stats...) and attributes.", "Lee todos los valores del jugador (leaderstats, Data, Stats...) y sus atributos."},
+        {"Distribui seus pontos sozinho, na proporcao dos pesos abaixo.", "Distribui seus pontos sozinho, na proporcao dos pesos abaixo.", "Automatically distributes your points according to the weights below.", "Distribuye tus puntos automáticamente según los pesos siguientes."},
+        {"Clique em um destino. O personagem fica parado ate o chao carregar.", "Clique em um destino. O personagem fica parado ate o chao carregar.", "Click a destination. The character stays still until the ground loads.", "Haz clic en un destino. El personaje espera hasta que cargue el suelo."},
+        {"Va ate a ilha, de um nome e salve a posicao.", "Va ate a ilha, de um nome e salve a posicao.", "Go to the island, enter a name and save the position.", "Ve a la isla, introduce un nombre y guarda la posición."},
+        {"A expansao vale so no cliente e e aplicada a cada novo alvo.", "A expansao vale so no cliente e e aplicada a cada novo alvo.", "The expansion is client-side only and applies to each new target.", "La expansión solo se aplica en el cliente a cada nuevo objetivo."},
+        {"Home", "Inicio", "Home", "Inicio"},
+        {"Frutas", "Frutas", "Fruits", "Frutas"},
+        {"Stats", "Status", "Stats", "Estadisticas"},
+        {"Scanner", "Scanner", "Scanner", "Escaner"},
+        {"Entrada nao identificada.", "Entrada nao identificada.", "Entrance not identified.", "Entrada no identificada."},
+        {"Nenhuma ilha encontrada em Map.Islands ou Props.RequireLv.", "Nenhuma ilha encontrada em Map.Islands ou Props.RequireLv.", "No islands found in Map.Islands or Props.RequireLv.", "No se encontraron islas en Map.Islands o Props.RequireLv."},
+        {"Usar marcadores RequireLv", "Usar marcadores RequireLv", "Use RequireLv markers", "Usar marcadores RequireLv"},
+        {"Ilhas reais por padrao. Use os marcadores RequireLv apenas se desejar.", "Ilhas reais por padrao. Use os marcadores RequireLv apenas se desejar.", "Actual islands by default. RequireLv markers are optional.", "Islas reales por defecto. Los marcadores RequireLv son opcionales."},
+        {"Ilhas", "Ilhas", "Islands", "Islas"},
+        {"Config", "Configuracoes", "Settings", "Ajustes"},
+        {"MISSOES", "MISSOES", "QUESTS", "MISIONES"},
+        {"Missao automatica", "Missao automatica", "Automatic quest", "Mision automatica"},
+        {"Missao atual", "Missao atual", "Current quest", "Mision actual"},
+        {"Farm da missao", "Farm da missao", "Quest farming", "Farmeo de mision"},
+        {"Painel", "Painel", "Dashboard", "Panel"},
+        {"Informacoes", "Informacoes", "Information", "Informacion"},
+        {"Como funciona", "Como funciona", "How it works", "Como funciona"},
+        {"Selecao de NPC", "Selecao de NPC", "NPC selection", "Seleccion de NPC"},
+        {"Controle", "Controle", "Controls", "Controles"},
+        {"Equipamento automatico", "Equipamento automatico", "Automatic equipment", "Equipo automatico"},
+        {"Visualizador de hitbox", "Visualizador de hitbox", "Hitbox viewer", "Visor de hitbox"},
+        {"Sessao", "Sessao", "Session", "Sesion"},
+        {"Stats do jogador", "Status do jogador", "Player stats", "Estadisticas del jugador"},
+        {"Teleporte de ilha", "Teleporte de ilha", "Island teleport", "Teletransporte de isla"},
+        {"Salvar destino", "Salvar destino", "Save destination", "Guardar destino"},
+        {"Estabilidade", "Estabilidade", "Stability", "Estabilidad"},
+        {"Scanner de NPCs", "Scanner de NPCs", "NPC scanner", "Escaner de NPC"},
+        {"Leitor de Dex", "Leitor de Dex", "Dex reader", "Lector Dex"},
+        {"Configuracoes", "Configuracoes", "Settings", "Ajustes"},
+        {"Nivel do jogador", "Nivel do jogador", "Player level", "Nivel del jugador"},
+        {"Alvo atual", "Alvo atual", "Current target", "Objetivo actual"},
+        {"Alvo", "Alvo", "Target", "Objetivo"},
+        {"Progresso", "Progresso", "Progress", "Progreso"},
+        {"Desativado", "Desativado", "Disabled", "Desactivado"},
+        {"desativado", "desativado", "disabled", "desactivado"},
+        {"ATIVO", "ATIVO", "ACTIVE", "ACTIVO"},
+        {"nenhum", "nenhum", "none", "ninguno"},
+        {"Atualizar tudo", "Atualizar tudo", "Refresh all", "Actualizar todo"},
+        {"Fechar e limpar tudo", "Fechar e limpar tudo", "Close and clean up", "Cerrar y limpiar todo"},
+        {"Limpar selecao", "Limpar selecao", "Clear selection", "Borrar seleccion"},
+        {"Pesquisar NPC pelo nome...", "Pesquisar NPC pelo nome...", "Search NPC by name...", "Buscar NPC por nombre..."},
+        {"Ativar missao automatica", "Ativar missao automatica", "Enable automatic quests", "Activar misiones automaticas"},
+        {"Procurar NPC de missao novamente", "Procurar NPC de missao novamente", "Find quest NPC again", "Buscar NPC de mision otra vez"},
+        {"Cancelar missao atual", "Cancelar missao atual", "Cancel current quest", "Cancelar mision actual"},
+        {"Trocar de missao ao subir de nivel", "Trocar de missao ao subir de nivel", "Switch quests on level up", "Cambiar mision al subir de nivel"},
+        {"Trocar para a missao do meu nivel agora", "Trocar para a missao do meu nivel agora", "Switch to my level quest now", "Cambiar a la mision de mi nivel"},
+        {"Nenhuma missao ativa", "Nenhuma missao ativa", "No active quest", "Ninguna mision activa"},
+        {"Troca de missao", "Troca de missao", "Quest switching", "Cambio de mision"},
+        {"EM ANDAMENTO", "EM ANDAMENTO", "IN PROGRESS", "EN CURSO"},
+        {"aguardando novo nivel", "aguardando novo nivel", "waiting for next level", "esperando nuevo nivel"},
+        {"nao identificado", "nao identificado", "not identified", "no identificado"},
+        {"NPCs vivos com esse nome", "NPCs vivos com esse nome", "Living NPCs with this name", "NPC vivos con este nombre"},
+        {"Atacando agora", "Atacando agora", "Attacking now", "Atacando ahora"},
+        {"ninguem", "ninguem", "nobody", "nadie"},
+        {"ativada", "ativada", "enabled", "activada"},
+        {"desativada", "desativada", "disabled", "desactivada"},
+        {"Status da missao", "Status da missao", "Quest status", "Estado de mision"},
+        {"Tipos de NPC", "Tipos de NPC", "NPC types", "Tipos de NPC"},
+        {"Alvo (nome)", "Alvo (nome)", "Target (name)", "Objetivo (nombre)"},
+        {"Atacando", "Atacando", "Attacking", "Atacando"},
+        {"Mostrar / ocultar janela de missoes", "Mostrar / ocultar janela de missoes", "Show / hide quest window", "Mostrar / ocultar ventana de misiones"},
+        {"Ativar silent aim", "Ativar silent aim", "Enable silent aim", "Activar silent aim"},
+        {"Envios na sessao", "Envios na sessao", "Session sends", "Envios en la sesion"},
+        {"Taxa", "Taxa", "Rate", "Tasa"},
+        {"Distancia minima", "Distancia minima", "Minimum distance", "Distancia minima"},
+        {"Forcar envio agora", "Forcar envio agora", "Force send now", "Forzar envio ahora"},
+        {"Zerar contador", "Zerar contador", "Reset counter", "Reiniciar contador"},
+        {"Nome selecionado", "Nome selecionado", "Selected name", "Nombre seleccionado"},
+        {"Mostrar alcance", "Mostrar alcance", "Show range", "Mostrar alcance"},
+        {"Limpar equipamento selecionado", "Limpar equipamento selecionado", "Clear selected equipment", "Borrar equipo seleccionado"},
+        {"Selecionado", "Selecionado", "Selected", "Seleccionado"},
+        {"Restaurar hitbox de todos os NPCs", "Restaurar hitbox de todos os NPCs", "Restore all NPC hitboxes", "Restaurar hitboxes de todos los NPC"},
+        {"Mostrar caixa", "Mostrar caixa", "Show box", "Mostrar caja"},
+        {"Restaurar tamanho", "Restaurar tamanho", "Restore size", "Restaurar tamaño"},
+        {"Ativar auto skill", "Ativar auto skill", "Enable auto skill", "Activar habilidad automatica"},
+        {"So com farm ativo e alvo vivo", "So com farm ativo e alvo vivo", "Only with active farm and living target", "Solo con farm activo y objetivo vivo"},
+        {"Teclas ativas", "Teclas ativas", "Active keys", "Teclas activas"},
+        {"Aguardando alvo", "Aguardando alvo", "Waiting for target", "Esperando objetivo"},
+        {"Usou a skill", "Usou a skill", "Used skill", "Uso habilidad"},
+        {"Auto Coletar Frutas", "Auto Coletar Frutas", "Auto collect fruits", "Recolectar frutas automaticamente"},
+        {"Ativar auto coletar frutas", "Ativar auto coletar frutas", "Enable automatic fruit collection", "Activar recoleccion automatica de frutas"},
+        {"prioridade", "prioridade", "priority", "prioridad"},
+        {"Pasta", "Pasta", "Folder", "Carpeta"},
+        {"encontrada", "encontrada", "found", "encontrada"},
+        {"NAO encontrada", "NAO encontrada", "NOT found", "NO encontrada"},
+        {"Frutas (Tools) na pasta", "Frutas (Tools) na pasta", "Fruits (Tools) in folder", "Frutas (Tools) en carpeta"},
+        {"Coletadas na sessao", "Coletadas na sessao", "Collected this session", "Recolectadas en la sesion"},
+        {"Farm pausado por fruta", "Farm pausado por fruta", "Farm paused for fruit", "Farm pausado por fruta"},
+        {"SIM", "SIM", "YES", "SI"},
+        {"nao", "nao", "no", "no"},
+        {"Escanear agora", "Escanear agora", "Scan now", "Escanear ahora"},
+        {"Escaneado", "Escaneado", "Scanned", "Escaneado"},
+        {"frutas encontradas", "frutas encontradas", "fruits found", "frutas encontradas"},
+        {"Retomar farm agora", "Retomar farm agora", "Resume farming now", "Reanudar farm ahora"},
+        {"Farm retomado manualmente", "Farm retomado manualmente", "Farm resumed manually", "Farm reanudado manualmente"},
+        {"Atualizar lista", "Atualizar lista", "Refresh list", "Actualizar lista"},
+        {"Tempo de sessao", "Tempo de sessao", "Session time", "Tiempo de sesion"},
+        {"Tempo farmando", "Tempo farmando", "Farming time", "Tiempo de farm"},
+        {"NPCs derrotados (estimativa)", "NPCs derrotados (estimativa)", "NPCs defeated (estimate)", "NPC derrotados (estimacion)"},
+        {"Missoes concluidas", "Missoes concluidas", "Quests completed", "Misiones completadas"},
+        {"Frutas coletadas", "Frutas coletadas", "Fruits collected", "Frutas recolectadas"},
+        {"Zerar contadores da sessao", "Zerar contadores da sessao", "Reset session counters", "Reiniciar contadores de sesion"},
+        {"Auto Upgrade de Status", "Auto Upgrade de Status", "Automatic stat upgrade", "Mejora automatica de estadisticas"},
+        {"Ativar auto upgrade", "Ativar auto upgrade", "Enable auto upgrade", "Activar mejora automatica"},
+        {"Pontos disponiveis", "Pontos disponiveis", "Available points", "Puntos disponibles"},
+        {"Pontos enviados na sessao", "Pontos enviados na sessao", "Points sent this session", "Puntos enviados en la sesion"},
+        {"Distribuir agora (uma vez)", "Distribuir agora (uma vez)", "Allocate now (once)", "Distribuir ahora (una vez)"},
+        {"Pesquisar destino", "Pesquisar destino", "Search destination", "Buscar destino"},
+        {"Escolha um destino", "Escolha um destino", "Choose a destination", "Elige un destino"},
+        {"Teleportando para", "Teleportando para", "Teleporting to", "Teletransportando a"},
+        {"Aguarde o teleporte atual terminar", "Aguarde o teleporte atual terminar", "Wait for current teleport to finish", "Espera a que termine el teletransporte"},
+        {"estabilizando no mapa", "estabilizando no mapa", "stabilizing on map", "estabilizando en el mapa"},
+        {"livre", "livre", "idle", "libre"},
+        {"Incluir NPCs de missao na lista", "Incluir NPCs de missao na lista", "Include quest NPCs in list", "Incluir NPC de mision en lista"},
+        {"Salvar posicao atual", "Salvar posicao atual", "Save current position", "Guardar posicion actual"},
+        {"Salvo", "Salvo", "Saved", "Guardado"},
+        {"Manter no mapa", "Manter no mapa", "Stay on map", "Permanecer en mapa"},
+        {"Voltar ao ultimo ponto seguro", "Voltar ao ultimo ponto seguro", "Return to last safe point", "Volver al ultimo punto seguro"},
+        {"Ainda nao ha ponto seguro guardado", "Ainda nao ha ponto seguro guardado", "No safe point saved yet", "Aun no hay punto seguro guardado"},
+        {"Tipos", "Tipos", "Types", "Tipos"},
+        {"Escanear novamente", "Escanear novamente", "Scan again", "Escanear otra vez"},
+        {"Entradas", "Entradas", "Entries", "Entradas"},
+        {"Pesquisar no dex", "Pesquisar no dex", "Search dex", "Buscar en dex"},
+        {"Atualizar Dex", "Atualizar Dex", "Refresh Dex", "Actualizar Dex"},
+        {"Limpar filtro", "Limpar filtro", "Clear filter", "Borrar filtro"},
+        {"Parar Auto Farm e acompanhamento", "Parar Auto Farm e acompanhamento", "Stop auto farm and following", "Detener auto farm y seguimiento"},
+        {"Desativar visualizador de hitbox", "Desativar visualizador de hitbox", "Disable hitbox viewer", "Desactivar visor de hitbox"},
+        {"Restaurar todas as hitboxes", "Restaurar todas as hitboxes", "Restore all hitboxes", "Restaurar todas las hitboxes"},
+        {"Missao concluida", "Missao concluida", "Quest completed", "Mision completada"},
+        {"Missao encerrada", "Missao encerrada", "Quest ended", "Mision finalizada"},
+        {"Em andamento", "Em andamento", "In progress", "En curso"},
+        {"Missao ativa", "Missao ativa", "Active quest", "Mision activa"},
+        {"Nivel do jogador nao identificado", "Nivel do jogador nao identificado", "Player level not identified", "Nivel del jugador no identificado"},
+        {"NPC da missao nao identificado", "NPC da missao nao identificado", "Quest NPC not identified", "NPC de mision no identificado"},
+        {"Erro ao solicitar missao", "Erro ao solicitar missao", "Error requesting quest", "Error al solicitar mision"},
+        {"Solicitando missao", "Solicitando missao", "Requesting quest", "Solicitando mision"},
+        {"Cancelando missao", "Cancelando missao", "Canceling quest", "Cancelando mision"},
+        {"Erro ao cancelar missao", "Erro ao cancelar missao", "Error canceling quest", "Error al cancelar mision"},
+        {"Nenhuma missao disponivel para seu nivel", "Nenhuma missao disponivel para seu nivel", "No quest available for your level", "Ninguna mision disponible para tu nivel"},
+        {"Missao correta em andamento", "Missao correta em andamento", "Correct quest in progress", "Mision correcta en curso"},
+        {"Cancelando missao antiga para pegar a do seu nivel", "Cancelando missao antiga para pegar a do seu nivel", "Canceling old quest to get your level quest", "Cancelando mision antigua para tomar la de tu nivel"},
+        {"Indo para outra ilha", "Indo para outra ilha", "Going to another island", "Yendo a otra isla"},
+        {"Teleportado para o NPC de missao", "Teleportado para o NPC de missao", "Teleported to quest NPC", "Teletransportado al NPC de mision"},
+        {"Interagindo com NPC de missao", "Interagindo com NPC de missao", "Interacting with quest NPC", "Interactuando con NPC de mision"},
+        {"Aguardando menu do NPC", "Aguardando menu do NPC", "Waiting for NPC menu", "Esperando menu del NPC"},
+        {"NPC de missao ou ProximityPrompt nao encontrado", "NPC de missao ou ProximityPrompt nao encontrado", "Quest NPC or ProximityPrompt not found", "NPC de mision o ProximityPrompt no encontrado"},
+        {"Novo nivel! Indo ao NPC para trocar de missao", "Novo nivel! Indo ao NPC para trocar de missao", "New level! Going to NPC to switch quests", "Nuevo nivel! Yendo al NPC para cambiar mision"},
+        {"Iniciando busca de missao", "Iniciando busca de missao", "Starting quest search", "Iniciando busqueda de mision"},
+        {"Ative a missao automatica primeiro", "Ative a missao automatica primeiro", "Enable automatic quests first", "Activa las misiones automaticas primero"},
+        {"PRIORIDADE: coletando", "PRIORIDADE: coletando", "PRIORITY: collecting", "PRIORIDAD: recolectando"},
+        {"Nao consegui coletar", "Nao consegui coletar", "Could not collect", "No pude recolectar"},
+        {"Nenhuma fruta em", "Nenhuma fruta em", "No fruit in", "Ninguna fruta en"},
+        {"Ativado, escaneando", "Ativado, escaneando", "Enabled, scanning", "Activado, escaneando"},
+        {"Teleportado para", "Teleportado para", "Teleported to", "Teletransportado a"},
+        {"Defina pelo menos um peso maior que 0", "Defina pelo menos um peso maior que 0", "Set at least one weight above 0", "Define al menos un peso mayor que 0"},
+        {"GUI de Stats nao encontrada", "GUI de Stats nao encontrada", "Stats GUI not found", "GUI de estadisticas no encontrada"},
+        {"Sem pontos para distribuir", "Sem pontos para distribuir", "No points to allocate", "Sin puntos para distribuir"},
+        {"Servidor nao aceitou, aguardando", "Servidor nao aceitou, aguardando", "Server did not accept, waiting", "Servidor no acepto, esperando"},
+        {"Distribuindo", "Distribuindo", "Allocating", "Distribuyendo"},
+        {"pontos", "pontos", "points", "puntos"},
+        {"Meu ponto", "Meu ponto", "My point", "Mi punto"},
+        {"Altura", "Altura", "Height", "Altura"},
+        {"Alcance", "Alcance", "Range", "Alcance"},
+        {"Intervalo", "Intervalo", "Interval", "Intervalo"},
+        {"Tamanho", "Tamanho", "Size", "Tamaño"},
+        {"Equipamento", "Equipamento", "Equipment", "Equipo"},
+        {"Missoes", "Missoes", "Quests", "Misiones"},
+        {"Frutas", "Frutas", "Fruits", "Frutas"},
+        {"Teleporte", "Teleporte", "Teleport", "Teletransporte"},
+        {"Nivel", "Nivel", "Level", "Nivel"},
+        {"Vida", "Vida", "Health", "Salud"},
+        {"Distancia", "Distancia", "Distance", "Distancia"},
+        {"Ativado", "Ativado", "Enabled", "Activado"},
+        {"Desativado", "Desativado", "Disabled", "Desactivado"},
+    }
+    table.sort(rows, function(a,b) return #a[1] > #b[1] end)
+    local column = ({pt=2,en=3,es=4})[lang]
+    local translator
+    local exact = {}
+    for _, row in ipairs(rows) do exact[row[1]] = row; exact[row[1]:lower()] = row end
+    local cache, cacheCount = {}, 0
+    local bound = setmetatable({}, {__mode="k"})
+    local function translate(text, object)
+        if text == "" then return text end
+        if cache[text] then return cache[text] end
+        local result = text
+        if column and exact[text] then return exact[text][column] end
+        if column and exact[text:lower()] then return exact[text:lower()][column] end
+        if translator then
+            local ok, value = pcall(function() return translator:Translate(object, text) end)
+            if ok and value ~= "" then result = value end
+        end
+        if column then
+            local pieces = {}
+            local pos = 1
+            local lower = text:lower()
+            while pos <= #text do
+                local matched = false
+                for _, row in ipairs(rows) do
+                    local source = row[1]
+                    local finish = pos + #source - 1
+                    if lower:sub(pos, finish) == source:lower()
+                        and (not source:sub(1,1):match("%w") or pos == 1 or not text:sub(pos-1,pos-1):match("%w"))
+                        and (not source:sub(-1):match("%w") or not text:sub(finish+1,finish+1):match("%w")) then
+                        table.insert(pieces, row[column])
+                        pos = finish + 1
+                        matched = true
+                        break
+                    end
+                end
+                if not matched then
+                    table.insert(pieces, text:sub(pos,pos))
+                    pos += 1
+                end
+            end
+            local localResult = table.concat(pieces)
+            if localResult ~= text then result = localResult end
+        end
+        if cacheCount >= 1024 then table.clear(cache); cacheCount = 0 end
+        cache[text] = result; cacheCount += 1
+        return result
+    end
+    local function bind(object)
+        if object.Name == "ThemeHexPreview" then return end
+        if bound[object] then return end
+        local property
+        if object:IsA("TextLabel") or object:IsA("TextButton") then property = "Text"
+        elseif object:IsA("TextBox") then property = "PlaceholderText" end
+        if not property then return end
+        local original = object[property]
+        local displayed = original
+        local function update()
+            if not object.Parent then return end
+            local current = object[property]
+            if current ~= displayed then original = current end
+            displayed = translate(original, object)
+            if current ~= displayed then object[property] = displayed end
+        end
+        bound[object] = update
+        object.AutoLocalize = false
+        object:GetPropertyChangedSignal(property):Connect(update)
+        update()
+    end
+    for _, object in ipairs(gui:GetDescendants()) do bind(object) end
+    table.insert(connections, gui.DescendantAdded:Connect(bind))
+    local revision = 0
+    local function setLanguage(newLocale)
+        revision += 1
+        local currentRevision = revision
+        locale = newLocale:lower()
+        lang = locale:sub(1, 2)
+        column = ({pt=2,en=3,es=4})[lang]
+        translator = nil
+        table.clear(cache); cacheCount = 0
+        for _, update in pairs(bound) do update() end
+        task.spawn(function()
+            local ok, value = pcall(function()
+                return service:GetTranslatorForPlayerAsync(player)
+            end)
+            if state.destroyed or currentRevision ~= revision then return end
+            if ok then translator = value end
+            table.clear(cache); cacheCount = 0
+            for _, update in pairs(bound) do update() end
+        end)
+    end
+    table.insert(connections, player:GetPropertyChangedSignal("LocaleId"):Connect(function()
+        setLanguage(player.LocaleId)
+    end))
+    setLanguage(locale)
+end
+
 --==================================================
 -- LOOP PRINCIPAL
 --==================================================
@@ -3503,7 +4765,7 @@ local attackTimer = 0
 local searchTimer = 0
 
 table.insert(connections, RunService.Heartbeat:Connect(function(dt)
-	if state.destroyed then return end
+	if state.destroyed or state.islandTraveling or state.flyActive then return end
 
 	if state.farm then state.farmSeconds += dt end
 
@@ -3525,17 +4787,7 @@ table.insert(connections, RunService.Heartbeat:Connect(function(dt)
 		end
 	end
 
-	-- SEGURA NO NPC durante a troca de missao: se o jogo puxar para longe, teleporta de novo
-	if state.autoQuest and state.questHoldPos
-		and os.clock() < (state.questHoldUntil or 0) and not state.teleporting then
-		local root = getPlayerRoot()
-
-		if root and (root.Position - state.questHoldPos).Magnitude > 12 then
-			stableTeleport(CFrame.new(state.questHoldPos), false)
-		end
-	end
-
-	if state.farm then
+	if state.farm and not state.questTeleporting and not state.questTraveling then
 		local npc = state.selectedNPC
 		local humanoid = npc and npc:FindFirstChildOfClass("Humanoid")
 		local npcRoot = npc and getRoot(npc)
@@ -3727,7 +4979,10 @@ task.spawn(function()
 			elseif not state.activeQuest
 				and not state.questMenuData
 				and not state.questTraveling
-				and not state.questInteractionBusy then
+				and not state.questInteractionBusy
+				and not state.pendingQuest
+				and not state.teleporting
+				and now >= (state.questHoldUntil or 0) then
 				beginAutomaticQuest()
 			end
 		end
@@ -3794,6 +5049,8 @@ cleanup = function()
 	state.autoQuest = false
 	state.debugEnabled = false
 	state.silentAim = false
+	if state.restoreAimIntegration then state.restoreAimIntegration() end
+	if state.restoreLocalCooldowns then state.restoreLocalCooldowns() end
 	state.autoFruit = false
 	state.fruitPausedFarm = false
 	state.upgrading = false
@@ -3823,8 +5080,56 @@ hub.close.MouseButton1Click:Connect(function() cleanup() end)
 --==================================================
 scanNPCs()
 scanInventory()
-print("GLUE SEA HUB v3 [NO COOLDOWN + SILENT AIM + AUTO FRUTAS Map.SpawnedFruits] carregado!")
+print("REAPER [NO COOLDOWN + SILENT AIM + AUTO FRUTAS Map.SpawnedFruits] carregado!")
 print("  Silent aim via Networks.Send('AimUpdate', {P = posicaoNPC})")
 print("  Ataque: " .. CONFIG.ATTACK_INTERVAL .. "s | Skill: 0.1s | Upgrade: 0.2s")
 print("  Auto frutas: workspace.Map.SpawnedFruits (scan " .. state.fruitScanInterval .. "s, prioridade sobre farm)")
 print("  Missao automatica: troca de missao ao subir de nivel ATIVA")
+
+-- REAPER: notificacoes locais de eventos (somente leitura)
+do
+    local starterGui = game:GetService("StarterGui")
+    local localization = game:GetService("LocalizationService")
+    local language = (player.LocaleId or localization.RobloxLocaleId or "en-us"):lower():sub(1, 2)
+    local messages = {
+        pt = {"World Boss apareceu!", "Sea Beast apareceu!"},
+        en = {"World Boss spawned!", "Sea Beast spawned!"},
+        es = {"¡Apareció un World Boss!", "¡Apareció una Sea Beast!"},
+    }
+    local notified = setmetatable({}, {__mode = "k"})
+    local function inspect(model)
+        if state.destroyed or notified[model] then return end
+        local kind
+        if model.Parent == workspace and model.Name == "Sea Beast" then
+            kind = 2
+        elseif model.Parent and model.Parent.Parent == workspace
+            and model.Parent.Name == "WorldBoss" and model:IsA("Model") then
+            kind = 1
+        end
+        if not kind then return end
+        notified[model] = true
+        local message = (messages[language] or messages.en)[kind]
+        task.spawn(function()
+            for attempt = 1, 5 do
+                if state.destroyed then return end
+                local ok = pcall(function()
+                    starterGui:SetCore("SendNotification", {Title = "REAPER", Text = message .. " — " .. model.Name, Duration = 8})
+                end)
+                if ok then return end
+                task.wait(1)
+            end
+        end)
+    end
+    table.insert(connections, workspace.DescendantAdded:Connect(function(object)
+        task.defer(inspect, object)
+    end))
+    table.insert(connections, workspace.DescendantRemoving:Connect(function(object)
+        notified[object] = nil
+    end))
+    local sea = workspace:FindFirstChild("Sea Beast")
+    if sea then inspect(sea) end
+    local bosses = workspace:FindFirstChild("WorldBoss")
+    if bosses then
+        for _, boss in ipairs(bosses:GetChildren()) do inspect(boss) end
+    end
+end
